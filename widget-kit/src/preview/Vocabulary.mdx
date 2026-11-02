@@ -1,0 +1,42 @@
+import { Meta } from '@storybook/addon-docs/blocks'
+import { VocabularyTable } from './VocabularyTable'
+
+<Meta title="Overview/Vocabulary" />
+
+# Vocabulary
+
+These are the words for Omi widgets. They come from `src/vocabulary.ts`, so this page, the code, the generator and the tests always agree. To add or change a word, edit that file.
+
+## Sizes
+
+<VocabularyTable group="SIZES" />
+
+## States
+
+Every widget has all four. Each one gets its own story and its own snapshot.
+
+<VocabularyTable group="STATES" />
+
+## Slots
+
+Where in the app a widget can go. Each slot takes certain sizes.
+
+<VocabularyTable group="SLOTS" />
+
+## Tones
+
+<VocabularyTable group="TONES" />
+
+## Parts
+
+The building blocks in `src/kit`. Widgets are made from these.
+
+<VocabularyTable group="PARTS" />
+
+## Making a new widget
+
+```
+npm run new-widget -- "Battery level" --size chip --slots bar,hub-home
+```
+
+This writes the view, its stories and adds it to the list. Fill in the data type, the sample and the ready view.

@@ -1,0 +1,2 @@
+/* The desktop app's own stylesheet, so previews match the app. */
+@import '../../desktop/windows/src/renderer/src/styles/globals.css';

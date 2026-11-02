@@ -1,0 +1,43 @@
+{
+  "name": "omi-widget-kit",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Widgets for the Omi desktop app, with a shared vocabulary, a generator and a Storybook preview.",
+  "scripts": {
+    "storybook": "storybook dev -p 6006 --no-open",
+    "build-storybook": "storybook build -o storybook-static --quiet",
+    "new-widget": "node scripts/new-widget.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "snapshots": "node scripts/snapshots.mjs",
+    "snapshots:update": "node scripts/snapshots.mjs --update",
+    "check": "npm run typecheck && npm run test && npm run build-storybook && npm run snapshots"
+  },
+  "devDependencies": {
+    "@fontsource-variable/inter": "^5.3.0",
+    "@fontsource-variable/jetbrains-mono": "^5.3.0",
+    "@fontsource-variable/newsreader": "^5.3.0",
+    "@storybook/addon-docs": "^10.6.2",
+    "@storybook/react-vite": "^10.6.2",
+    "@types/node": "^22.20.5",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^5.2.0",
+    "autoprefixer": "^10.6.2",
+    "clsx": "^2.1.1",
+    "lucide-react": "^1.16.0",
+    "pixelmatch": "^8.0.0",
+    "playwright": "^1.63.0",
+    "pngjs": "^7.0.0",
+    "postcss": "^8.5.32",
+    "react": "^19.2.1",
+    "react-dom": "^19.2.1",
+    "storybook": "^10.6.2",
+    "tailwind-merge": "^3.7.0",
+    "tailwindcss": "^3.4.19",
+    "typescript": "^5.9.3",
+    "vite": "^7.2.6",
+    "vitest": "^3.2.4"
+  }
+}
