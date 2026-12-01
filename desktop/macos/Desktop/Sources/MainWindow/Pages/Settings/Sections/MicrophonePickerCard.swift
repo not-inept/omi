@@ -70,6 +70,28 @@ private final class AudioInputDeviceListObserver: ObservableObject {
   }
 }
 
+/// Subtitle and badge for one input row. Pure, so the wording each recognised
+/// device gets is unit-testable without CoreAudio hardware.
+enum MicrophonePickerRowLabel {
+  static func subtitle(name: String, isBluetooth: Bool) -> String? {
+    if AudioCaptureService.isMetaGlassesName(name) {
+      return "Ray-Ban Meta glasses — voice-quality Bluetooth audio while capturing"
+    }
+    // Over Bluetooth a DJI transmitter is just another hands-free mic; the
+    // receiver plugged in over USB carries the transmitters' full-quality audio.
+    if AudioCaptureService.isDjiMicName(name) && !isBluetooth {
+      return "DJI Mic receiver — full-quality audio from its wireless transmitters"
+    }
+    return isBluetooth ? "Bluetooth microphone" : nil
+  }
+
+  static func badge(name: String) -> String? {
+    if AudioCaptureService.isMetaGlassesName(name) { return "Glasses" }
+    if AudioCaptureService.isDjiMicName(name) { return "DJI" }
+    return nil
+  }
+}
+
 /// Microphone selection for transcription capture. "System Default" follows
 /// macOS; an explicit device (e.g. Ray-Ban Meta glasses paired over Bluetooth)
 /// pins capture to that device. Bluetooth mics run at voice quality (HFP) while
@@ -119,10 +141,8 @@ struct MicrophonePickerCard: View {
         row(
           selected: preferredUID == device.uid,
           title: device.name,
-          subtitle: AudioCaptureService.isMetaGlassesName(device.name)
-            ? "Ray-Ban Meta glasses — voice-quality Bluetooth audio while capturing"
-            : (device.isBluetooth ? "Bluetooth microphone" : nil),
-          badge: AudioCaptureService.isMetaGlassesName(device.name) ? "Glasses" : nil
+          subtitle: MicrophonePickerRowLabel.subtitle(name: device.name, isBluetooth: device.isBluetooth),
+          badge: MicrophonePickerRowLabel.badge(name: device.name)
         ) {
           preferredUID = device.uid
           onChanged()
