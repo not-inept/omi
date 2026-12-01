@@ -554,6 +554,14 @@ class AudioCaptureService: @unchecked Sendable {
       || lower.hasPrefix("el ai ")
   }
 
+  /// DJI's wireless mics (Mic, Mic 2, Mic 3, Mic Mini) show up as a plain USB or
+  /// Bluetooth input named after the product, so the name is the only identity
+  /// signal here too. Match "DJI Mic" as a phrase, optionally followed by a model
+  /// number, so a DJI camera's own built-in "Microphone" input is not claimed.
+  static func isDjiMicName(_ name: String) -> Bool {
+    name.range(of: #"\bdji[ _-]?mic(?![a-z])"#, options: [.regularExpression, .caseInsensitive]) != nil
+  }
+
   /// Human-readable name for a CoreAudio device.
   static func deviceName(for deviceID: AudioDeviceID) -> String? {
     deviceStringProperty(deviceID, selector: kAudioObjectPropertyName)
