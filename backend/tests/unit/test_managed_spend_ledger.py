@@ -20,6 +20,7 @@ os.environ.setdefault('ENCRYPTION_SECRET', 'omi_ZwB2ZNqB2HHpMK6wStk7sTpavJiPTFg7
 
 import database._client as firestore_client_module
 from database.llm_gateway_accounting import ATTEMPTS_COLLECTION
+from llm_gateway.gateway import accounting
 from llm_gateway.gateway.accounting import CostStatus, PricedUsage, ProviderResponseMetadata, ProviderUsage, UsageStatus
 from routers import desktop_proxy, omni_relay
 from utils.llm import desktop_gemini_telemetry
@@ -57,8 +58,16 @@ class _FakeDocument:
             raise AlreadyExists('attempt already exists')
         self._documents[self._id] = dict(data)
 
-    def get(self, _fields: list[str] | None = None) -> _FakeSnapshot:
+    def get(self, _fields: list[str] | None = None, transaction: Any = None) -> _FakeSnapshot:
         return _FakeSnapshot(self._documents.get(self._id))
+
+    def set(self, data: dict[str, Any], merge: bool = False) -> None:
+        current = self._documents.get(self._id, {})
+        stored = dict(current) if merge else {}
+        from tests.unit.fixtures.shadow_usage_firestore import merge as merge_fields
+
+        merge_fields(stored, data)
+        self._documents[self._id] = stored
 
 
 class _FakeCollection:
@@ -69,6 +78,29 @@ class _FakeCollection:
         return _FakeDocument(self.documents, document_id)
 
 
+class _FakeTransaction:
+    _max_attempts = 1
+    _read_only = False
+
+    def _clean_up(self) -> None:
+        pass
+
+    def _begin(self, retry_id=None) -> None:
+        self._id = retry_id or 'fake-transaction'
+
+    def _commit(self) -> None:
+        pass
+
+    def _rollback(self) -> None:
+        pass
+
+    def create(self, document: _FakeDocument, data: dict[str, Any]) -> None:
+        document.create(data)
+
+    def set(self, document: _FakeDocument, data: dict[str, Any], merge: bool = False) -> None:
+        document.set(data, merge=merge)
+
+
 class _FakeFirestoreClient:
     def __init__(self, *, subscription_plan: str | None = 'basic') -> None:
         users = {UID: {'subscription': {'plan': subscription_plan}}} if subscription_plan else {}
@@ -76,6 +108,9 @@ class _FakeFirestoreClient:
 
     def collection(self, name: str) -> _FakeCollection:
         return _FakeCollection(self.collections.setdefault(name, {}))
+
+    def transaction(self) -> _FakeTransaction:
+        return _FakeTransaction()
 
     def spend_rows(self, *, uid: str, feature: str, date: str = TODAY) -> list[dict[str, Any]]:
         """The per-uid-per-feature query the proofs run (three equality filters)."""
@@ -130,7 +165,24 @@ def test_event_carries_attribution_and_groups_by_invocation_ordinal() -> None:
     assert event.cost_status == CostStatus.UNPRICED
 
 
-def test_reported_usage_is_priced_on_the_gateway_rate_card() -> None:
+@pytest.mark.parametrize(
+    'frozen, expected_card_id, expected_cost_micro_usd',
+    [
+        (datetime(2026, 10, 17, tzinfo=timezone.utc), 'vertex.gemini-2.5-flash.2026-10-15', 540_000),
+        (datetime(2026, 10, 18, tzinfo=timezone.utc), 'vertex.gemini-2.5-flash.2026-10-18', 300_000),
+    ],
+)
+def test_reported_usage_is_priced_on_the_gateway_rate_card(
+    monkeypatch, frozen, expected_card_id, expected_cost_micro_usd
+) -> None:
+    class FrozenDateTime(datetime):
+        _now = frozen
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls._now.astimezone(tz) if tz else cls._now.replace(tzinfo=None)
+
+    monkeypatch.setattr(accounting, 'datetime', FrozenDateTime)
     usage = ProviderUsage(
         prompt_tokens=1_000_000, uncached_input_tokens=1_000_000, output_tokens=0, total_tokens=1_000_000
     )
@@ -138,8 +190,8 @@ def test_reported_usage_is_priced_on_the_gateway_rate_card() -> None:
 
     assert event.usage_status == UsageStatus.CONFIRMED
     assert event.cost_status == CostStatus.ESTIMATED
-    assert event.rate_card_id == 'vertex.gemini-2.5-flash.2026-10-15'
-    assert event.estimated_cost_micro_usd and event.estimated_cost_micro_usd > 0
+    assert event.rate_card_id == expected_card_id
+    assert event.estimated_cost_micro_usd == expected_cost_micro_usd
 
 
 def test_caller_priced_usage_replaces_a_missing_rate_card() -> None:
@@ -186,6 +238,15 @@ def test_record_writes_one_immutable_row_with_the_tier_snapshot(ledger_client) -
     assert rows[0]['subscription_tier'] == 'basic'
     assert rows[0]['plan_id'] == 'basic'
     assert rows[0]['caller'] == 'desktop_proxy'
+
+
+def test_record_managed_attempt_enables_account_deletion_fence(monkeypatch, ledger_client) -> None:
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setattr(ledger, 'record_llm_gateway_attempt', lambda _event, **kwargs: captured.append(kwargs) or True)
+
+    assert ledger.record_managed_attempt(_attempt())
+
+    assert captured[0]['fence_account_deletion'] is True
 
 
 def test_schedule_is_inert_when_accounting_is_off(monkeypatch) -> None:
@@ -559,7 +620,6 @@ async def _run_relay(
     monkeypatch.setattr(omni_relay, 'extract_byok_from_websocket', lambda _ws: dict(validated))
     monkeypatch.setattr(omni_relay, 'validate_byok_websocket_keys', lambda _uid, keys: (dict(keys), None))
     monkeypatch.setattr(omni_relay, 'set_validated_byok_keys', lambda _keys, _uid: None)
-    monkeypatch.setattr(omni_relay, 'is_trial_paywalled', lambda *_a, **_k: False)
     monkeypatch.setattr(
         omni_relay.users_db, 'is_byok_active', lambda _uid: byok if byok_enrolled is None else byok_enrolled
     )

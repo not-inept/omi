@@ -35,6 +35,14 @@ from testing.import_isolation import AutoMockModule, load_module_fresh, stub_mod
 # guard measuring the test rather than a one-time import.
 import utils.memory.learned_today  # noqa: F401
 
+
+@pytest.fixture(autouse=True)
+def _calendar_day_recap_window(monkeypatch):
+    # These cases pin the calendar-day window (the RECAP_WINDOW_MODE kill switch);
+    # test_recap_window and test_recap_window_cron cover the since-last default.
+    monkeypatch.setenv('RECAP_WINDOW_MODE', 'calendar_day')
+
+
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 
 
@@ -116,6 +124,10 @@ def _loaded_job() -> Iterator[Tuple[ModuleType, ModuleType, FakeRedis, RecordedF
         },
     )
     stubs = {
+        'database.account_deletion_marker': _module(
+            'database.account_deletion_marker',
+            account_deletion_blocks_user_work=lambda _uid: False,
+        ),
         # utils.memory.learned_today -> models.memories -> database._client pulls
         # the Firestore SDK into the import graph; the job never touches it here.
         'database._client': AutoMockModule('database._client'),
@@ -196,7 +208,8 @@ def test_one_failing_user_does_not_abort_the_rest_of_the_group() -> None:
 
 def test_per_user_budget_exceeded_is_recorded_and_skipped() -> None:
     with _loaded_job() as (notifications, _db, _redis, fallbacks):
-        notifications.DAILY_SUMMARY_USER_BUDGET_SECONDS = 0.05
+        # The three fast accounts must finish inside this real budget on a loaded runner; 50ms raced them.
+        notifications.DAILY_SUMMARY_USER_BUDGET_SECONDS = 0.5
         release = threading.Event()
         served: List[str] = []
 
@@ -524,6 +537,10 @@ def _loaded_send_path(
         return memories_learned
 
     stubs = {
+        'database.account_deletion_marker': _module(
+            'database.account_deletion_marker',
+            account_deletion_blocks_user_work=lambda _uid: False,
+        ),
         'database._client': AutoMockModule('database._client'),
         'database.conversations': _module(
             'database.conversations',

@@ -29,6 +29,7 @@ from utils.mcp_analytics import (
     schedule_mcp_tool_use_succeeded,
 )
 from utils.mcp_context import MCP_SERVER_INSTRUCTIONS
+from utils.mcp_server import tool_metrics
 from utils.mcp_server.auth import MCPAuthContext, authenticate_mcp_request, invalid_mcp_auth_exception
 from utils.mcp_server.constants import MCP_MAX_BATCH_MESSAGES
 from utils.mcp_server.errors import ToolExecutionError, stable_error_code, tool_error_from_http
@@ -40,6 +41,7 @@ from utils.mcp_server.payloads import (
 )
 from utils.mcp_server.registry import (
     MCP_TOOLS,
+    TOOLS_BY_NAME,
     TOOL_REQUIRED_SCOPE,
     execute_tool,
     spec_for_tool,
@@ -68,6 +70,7 @@ from utils.mcp_server.versions import (
     unsupported_version_error,
 )
 from utils.other.endpoints import check_rate_limit_context, check_rate_limit_inline
+from utils.ladder_v1 import enforce_daily_cap
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +109,18 @@ def _protocol_error_response(msg_id: Any, exc: JsonRpcProtocolError) -> Dict[str
 
 def _tools_for_scopes(scopes: List[str]) -> List[Dict[str, Any]]:
     scope_set = set(scopes)
-    return [tool for tool in MCP_TOOLS if TOOL_REQUIRED_SCOPE.get(tool["name"]) in scope_set]
+    from config.demand_processing import tool_enabled
+
+    return [
+        (
+            TOOLS_BY_NAME[tool['name']].list_entry()
+            if tool['name'] in {'get_conversation_by_id', 'get_conversations_by_ids'}
+            else tool
+        )
+        for tool in MCP_TOOLS
+        if TOOL_REQUIRED_SCOPE.get(tool["name"]) in scope_set
+        and (tool['name'] != 'process_recent_conversations' or tool_enabled())
+    ]
 
 
 def require_tool_scope(auth_context: MCPAuthContext, tool_name: str) -> None:
@@ -132,6 +146,14 @@ def _tool_call_analytics(
     effective_version: str,
 ) -> None:
     spec = spec_for_tool(tool_name)
+    tool_metrics.record_tool_call(
+        tool_name,
+        auth_type=auth_context.auth_type,
+        client_id=auth_context.client_id,
+        outcome=outcome,
+        error_category=error_category,
+        duration_ms=duration_ms,
+    )
     schedule_mcp_tool_call(
         uid=auth_context.uid,
         tool_name=tool_name,
@@ -147,6 +169,7 @@ def _tool_call_analytics(
         client_name=request.client_name,
         in_batch=request.in_batch,
         write_operation=spec.write_operation if spec is not None else "none",
+        agent=auth_context.agent,
     )
 
 
@@ -199,12 +222,42 @@ def _handle_tool_call(
     started_at = time.monotonic()
     tool_error: Optional[ToolExecutionError] = None
     result: Optional[Dict[str, Any]] = None
+    daily: dict | None = None
     try:
         require_tool_scope(auth_context, tool_name)
+        # Hosted tool calls share the daily request count. They do not draw
+        # the monthly usage budget.
+        daily = enforce_daily_cap(auth_context.uid)
         result = execute_tool(auth_context.uid, tool_name, arguments, auth_context=auth_context.memory_context)
     except ToolExecutionError as e:
         tool_error = e
     except HTTPException as exc:
+        # A Redis outage at admission is the same retryable 503 REST returns.
+        # A reached daily cap stays a model-visible tool result.
+        if exc.status_code == 503 and exc.detail == 'usage_unavailable':
+            tool_metrics.record_tool_call(
+                tool_name,
+                auth_type=auth_context.auth_type,
+                client_id=auth_context.client_id,
+                outcome="error",
+                error_category="internal",
+                duration_ms=(time.monotonic() - started_at) * 1_000,
+            )
+            raise
+        detail: Any = exc.detail
+        if isinstance(detail, dict) and detail.get('error') in {'mcp_daily_cap', 'usage_budget_exhausted'}:
+            payload = _tool_error_payload(detail['error'], str(detail))
+            payload['_meta'] = {'omi_usage': detail}
+            # Metrics only: the sampled PostHog event has never covered capped calls.
+            tool_metrics.record_tool_call(
+                tool_name,
+                auth_type=auth_context.auth_type,
+                client_id=auth_context.client_id,
+                outcome="error",
+                error_category="capped",
+                duration_ms=(time.monotonic() - started_at) * 1_000,
+            )
+            return create_mcp_response(msg_id, _complete_result(payload, effective_version))
         tool_error = tool_error_from_http(exc)
     except Exception:
         logger.exception("hosted MCP tool call failed tool=%s", mcp_tool_enum(tool_name))
@@ -317,6 +370,7 @@ def _handle_tool_call(
             if marker_client_name is not None
             else normalize_client_name(client_info_name({"params": params}), None)
         ),
+        agent=auth_context.agent,
     )
     _tool_call_analytics(
         auth_context,
@@ -330,7 +384,11 @@ def _handle_tool_call(
         result_count=result_count_for_tool_result(tool_name, result or {}),
         effective_version=effective_version,
     )
-    return create_mcp_response(msg_id, _complete_result(_tool_result_payload(result or {}), effective_version))
+    payload = _tool_result_payload(result or {})
+    tool_metrics.record_tool_result(tool_name, result or {}, payload)
+    if daily is not None and daily['state'] == 'nudge':
+        payload['_meta'] = dict(payload.get('_meta') or {}, omi_usage={**daily, 'trigger': 'mcp_daily_cap'})
+    return create_mcp_response(msg_id, _complete_result(payload, effective_version))
 
 
 def _envelope_error(message: Dict[str, Any]) -> Optional[Tuple[int, str, Any]]:

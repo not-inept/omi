@@ -7,6 +7,8 @@ so a long pull never dies on a 60-minute token expiry and no token is written to
 import json, os, ssl, sys, time, urllib.request, urllib.error, hashlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import auth_http  # noqa: E402
+
 if os.environ.get("FINOPS_AUTH") == "cloudrun":
     import cloudrun as gcpauth  # noqa: E402
 else:
@@ -15,7 +17,13 @@ else:
 PROJECT = gcpauth.PROJECT
 TOKEN = gcpauth.TOKEN
 
-BASE = f"https://firestore.googleapis.com/v1/projects/{PROJECT}/databases/(default)/documents"
+# Keep in step with backend/utils/staging_fence.PROD_FIRESTORE_DATABASES: any other value would
+# report an empty or non-prod database as production spend.
+PROD_DATABASES = ("(default)", "omi-uc1")
+DATABASE = os.environ.get("FIRESTORE_DATABASE_ID") or "(default)"
+if DATABASE not in PROD_DATABASES:
+    raise SystemExit(f"FIRESTORE_DATABASE_ID={DATABASE!r} is not a production database {PROD_DATABASES}")
+BASE = f"https://firestore.googleapis.com/v1/projects/{PROJECT}/databases/{DATABASE}/documents"
 
 
 def token(force=False):
@@ -40,8 +48,10 @@ def post(path, body, retries=5):
             },
         )
         try:
-            with urllib.request.urlopen(req, context=_CTX, timeout=180) as r:
+            with auth_http.open_authenticated(req, timeout=180, ssl_context=_CTX) as r:
                 return json.loads(r.read().decode())
+        except auth_http.RedirectRefused:
+            raise RuntimeError("firestore redirect refused") from None
         except urllib.error.HTTPError as e:
             body_txt = e.read().decode()[:4000]
             last = (e.code, body_txt)
@@ -65,8 +75,10 @@ def get(path, params="", retries=5):
     for i in range(retries):
         req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token()})
         try:
-            with urllib.request.urlopen(req, context=_CTX, timeout=180) as r:
+            with auth_http.open_authenticated(req, timeout=180, ssl_context=_CTX) as r:
                 return json.loads(r.read().decode())
+        except auth_http.RedirectRefused:
+            raise RuntimeError("firestore redirect refused") from None
         except urllib.error.HTTPError as e:
             body_txt = e.read().decode()[:4000]
             last = (e.code, body_txt)

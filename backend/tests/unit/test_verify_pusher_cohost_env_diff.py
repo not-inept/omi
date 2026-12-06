@@ -65,6 +65,27 @@ def test_preflight_passes_on_good_fixture(gate: SimpleNamespace, chart_fixture: 
     assert gate.validate_preflight(chart_fixture) == []
 
 
+@pytest.mark.parametrize('environment', ['dev', 'prod'])
+@pytest.mark.parametrize(
+    'key',
+    [
+        'RECORD_FRESH_MERGE_ENABLED',
+        'RECORD_NOTES_EAGER_ENABLED',
+        'RECORD_FOLLOWUP_WAKE_ENABLED',
+        'RECORD_SEAL_WAKE_PRESERVED_ENABLED',
+    ],
+)
+def test_record_latency_binding_cannot_disappear(gate, chart_fixture, environment, key):
+    values = chart_fixture / f'backend/charts/backend-listen/{environment}_omi_backend_listen_values.yaml'
+    source = values.read_text()
+    source, count = re.subn(r'  - name: ' + key + r'\n    value: [^\n]+\n', '', source)
+    assert count == 1
+    values.write_text(source)
+    assert f'[{environment}] record latency flag {key} missing on backend-listen' in gate.validate_preflight(
+        chart_fixture
+    )
+
+
 @pytest.mark.parametrize("env", ("dev", "prod"))
 def test_shared_chat_frontend_auth_is_listen_only(gate: SimpleNamespace, env: str) -> None:
     allowed = gate.LISTEN_ONLY_ALLOWED[env]
@@ -133,20 +154,47 @@ def test_new_listen_only_key_fails(gate: SimpleNamespace, chart_fixture: Path) -
     assert any("unexplained listen-only env OMI_ENV_DIFF_PROBE" in error for error in errors)
 
 
-def test_missing_required_flag_on_pusher_fails(gate: SimpleNamespace, chart_fixture: Path) -> None:
-    values = chart_fixture / "backend/charts/pusher/prod_omi_pusher_values.yaml"
-    replace_once(
-        values,
-        '  - name: CONVERSATION_CALENDAR_CONTEXT_READ_ENABLED\n    value: "true"\n',
-        "",
-    )
+@pytest.mark.parametrize("env", ("dev", "prod"))
+def test_queue_age_publisher_is_listener_only_with_precise_values(gate: SimpleNamespace, env: str) -> None:
+    pusher, _ = gate._read_values(REPO_ROOT, "pusher", env)
+    listen, _ = gate._read_values(REPO_ROOT, "listen", env)
+
+    assert pusher["FSR_QUEUE_AGE_PUBLISHER"].value == "0"
+    assert listen["FSR_QUEUE_AGE_PUBLISHER"].value == "1"
+    assert "FSR_QUEUE_AGE_PUBLISHER" in gate.SHARED_VALUE_DIFF_ALLOWED[env]
+    assert gate.validate_preflight(REPO_ROOT) == []
+
+
+def test_queue_age_publisher_may_be_absent_on_pusher(gate: SimpleNamespace, chart_fixture: Path) -> None:
+    values = chart_fixture / "backend/charts/pusher/dev_omi_pusher_values.yaml"
+    replace_once(values, '  - name: FSR_QUEUE_AGE_PUBLISHER\n    value: "0"\n', "")
 
     errors = gate.validate_preflight(chart_fixture)
 
-    assert any(
-        "required identical flag CONVERSATION_CALENDAR_CONTEXT_READ_ENABLED is missing on pusher" in error
-        for error in errors
+    assert not any("FSR_QUEUE_AGE_PUBLISHER" in error for error in errors)
+
+
+@pytest.mark.parametrize(
+    ("service", "expected", "changed", "error"),
+    (
+        ("pusher", 'value: "0"', 'value: "1"', "must be '0' or absent on pusher"),
+        ("listen", 'value: "1"', 'value: "0"', "must be '1' on backend-listen"),
+    ),
+)
+def test_queue_age_publisher_rejects_unexpected_values(
+    gate: SimpleNamespace, chart_fixture: Path, service: str, expected: str, changed: str, error: str
+) -> None:
+    values = (
+        chart_fixture
+        / f"backend/charts/{'backend-listen' if service == 'listen' else 'pusher'}/prod_omi_{'backend_listen' if service == 'listen' else 'pusher'}_values.yaml"
     )
+    replace_once(
+        values,
+        f"  - name: FSR_QUEUE_AGE_PUBLISHER\n    {expected}\n",
+        f"  - name: FSR_QUEUE_AGE_PUBLISHER\n    {changed}\n",
+    )
+
+    assert any(error in message for message in gate.validate_preflight(chart_fixture))
 
 
 @pytest.mark.parametrize("env", ("dev", "prod"))
@@ -186,18 +234,21 @@ def test_ledger_switch_off_on_pusher_fails(gate: SimpleNamespace, chart_fixture:
     assert any(f"[{env}] required identical flag LLM_GATEWAY_ACCOUNTING_ENABLED disagrees" in error for error in errors)
 
 
-def test_required_flag_value_disagreement_fails(gate: SimpleNamespace, chart_fixture: Path) -> None:
-    values = chart_fixture / "backend/charts/pusher/prod_omi_pusher_values.yaml"
-    replace_once(
-        values,
-        '  - name: CONVERSATION_CALENDAR_CONTEXT_READ_ENABLED\n    value: "true"\n',
-        '  - name: CONVERSATION_CALENDAR_CONTEXT_READ_ENABLED\n    value: "false"\n',
-    )
-
-    errors = gate.validate_preflight(chart_fixture)
-
+@pytest.mark.parametrize('env', ['dev', 'prod'])
+@pytest.mark.parametrize(
+    'key',
+    [
+        'EPISODE_COMPOSER_DEFAULT_CONTEXT_ENABLED',
+        'HOME_SETTLED_EMPTY_WIRE_ENABLED',
+        'CONVERSATION_NOTES_SCALED_DETAIL_ENABLED',
+    ],
+)
+def test_episode_switch_missing_on_either_cohost_refuses_roll(gate, chart_fixture, env, key):
+    values = chart_fixture / f'backend/charts/pusher/{env}_omi_pusher_values.yaml'
+    replace_once(values, f'  - name: {key}\n    value: "true"\n', '')
     assert any(
-        "required identical flag CONVERSATION_CALENDAR_CONTEXT_READ_ENABLED disagrees" in error for error in errors
+        f'required identical flag {key} is missing on pusher' in error
+        for error in gate.validate_preflight(chart_fixture)
     )
 
 
@@ -272,3 +323,107 @@ def test_partial_sync_authority_stage_is_rejected(gate, chart_fixture, stage, na
     expected = stages[stage][name]
     replace_once(path, f'  - name: {name}\n    value: "{expected}"\n', f'  - name: {name}\n    value: "{value}"\n')
     assert gate.validate_preflight(chart_fixture)
+
+
+@pytest.mark.parametrize('env', ('dev', 'prod'))
+def test_batch_intake_and_worker_settings_are_explained_listen_only(gate: SimpleNamespace, env: str) -> None:
+    batch_listen_only = gate._BATCH_PIPELINE_LISTEN_ONLY
+    if env == 'prod':
+        batch_listen_only = batch_listen_only - {'BATCH_PIPELINE_UID_ALLOWLIST'}
+    assert batch_listen_only <= gate.LISTEN_ONLY_ALLOWED[env]
+    assert ('BATCH_PIPELINE_UID_ALLOWLIST' in gate.LISTEN_ONLY_ALLOWED[env]) == (env == 'dev')
+    assert 'SERVER_BATCH_UNSUPPORTED_LANGUAGES' in gate._BATCH_PIPELINE_LISTEN_ONLY
+    assert 'BATCH_PIPELINE_ENABLED' in gate._BATCH_PIPELINE_LISTEN_ONLY
+    assert 'BATCH_INPUT_EXPIRING_ENABLED' in gate._BATCH_PIPELINE_LISTEN_ONLY
+    assert 'BATCH_PIPELINE_UID_ALLOWLIST' in gate._BATCH_PIPELINE_LISTEN_ONLY
+    assert 'BATCH_PIPELINE_LIVE_ADMISSION_ENABLED' not in gate._BATCH_PIPELINE_LISTEN_ONLY
+    assert 'BUCKET_BATCH_PIPELINE' in gate._BATCH_PIPELINE_LISTEN_ONLY
+    assert 'BATCH_PIPELINE_RECOVERY_MODE' in gate._BATCH_PIPELINE_LISTEN_ONLY
+    assert 'BATCH_PIPELINE_RECOVERY_UID_ALLOWLIST' in gate._BATCH_PIPELINE_LISTEN_ONLY
+    assert gate.validate_preflight(REPO_ROOT) == []
+
+
+def test_copying_batch_admission_to_pusher_is_not_silently_allowed(gate: SimpleNamespace, chart_fixture: Path) -> None:
+    path = chart_fixture / 'backend/charts/pusher/prod_omi_pusher_values.yaml'
+    text = path.read_text()
+    path.write_text(text.replace('env:\n', 'env:\n  - name: BATCH_PIPELINE_ENABLED\n    value: "true"\n', 1))
+    assert any(
+        'BATCH_PIPELINE_ENABLED is no longer listen-only' in error for error in gate.validate_preflight(chart_fixture)
+    )
+
+
+@pytest.mark.parametrize('env', ('dev', 'prod'))
+def test_reconnect_recovery_switch_belongs_only_to_listen(gate: SimpleNamespace, env: str) -> None:
+    assert 'STALE_IN_PROGRESS_RECOVERY_ENABLED' in gate.LISTEN_ONLY_ALLOWED[env]
+    assert gate.validate_preflight(REPO_ROOT) == []
+
+
+def test_reconnect_recovery_switch_copied_to_pusher_is_rejected(gate: SimpleNamespace, chart_fixture: Path) -> None:
+    path = chart_fixture / 'backend/charts/pusher/prod_omi_pusher_values.yaml'
+    path.write_text(
+        path.read_text().replace('env:\n', 'env:\n  - name: STALE_IN_PROGRESS_RECOVERY_ENABLED\n    value: "true"\n', 1)
+    )
+    assert any(
+        'STALE_IN_PROGRESS_RECOVERY_ENABLED is no longer listen-only' in error
+        for error in gate.validate_preflight(chart_fixture)
+    )
+
+
+def test_replay_binding_is_explained_only_on_prod_listen(gate: SimpleNamespace) -> None:
+    keys = gate._FINALIZATION_REPLAY_LISTEN_ONLY
+    assert keys <= gate.LISTEN_ONLY_ALLOWED['prod']
+    assert not keys & gate.LISTEN_ONLY_ALLOWED['dev']
+    assert 'LISTEN_FINALIZATION_DISPATCH_MODE' not in keys
+    assert gate.validate_preflight(REPO_ROOT) == []
+
+
+@pytest.mark.parametrize(
+    'name',
+    (
+        'LISTEN_FINALIZATION_REPLAY_ENABLED',
+        'LISTEN_FINALIZATION_TASKS_QUEUE',
+        'LISTEN_FINALIZATION_TASKS_HANDLER_URL',
+        'LISTEN_FINALIZATION_TASKS_INVOKER_SA',
+        'LISTEN_FINALIZATION_TASKS_MAX_ATTEMPTS',
+    ),
+)
+def test_copying_replay_binding_to_pusher_is_rejected(gate: SimpleNamespace, chart_fixture: Path, name: str) -> None:
+    path = chart_fixture / 'backend/charts/pusher/prod_omi_pusher_values.yaml'
+    path.write_text(path.read_text().replace('env:\n', f'env:\n  - name: {name}\n    value: "probe"\n', 1))
+    assert any(f'{name} is no longer listen-only' in error for error in gate.validate_preflight(chart_fixture))
+
+
+@pytest.mark.parametrize('env', ('dev', 'prod'))
+def test_preview_custody_rollback_is_listen_only(gate: SimpleNamespace, chart_fixture: Path, env: str) -> None:
+    values = chart_fixture / f'backend/charts/backend-listen/{env}_omi_backend_listen_values.yaml'
+    replace_once(
+        values,
+        '  - name: LISTEN_PREVIEW_BATCH_CUSTODY_ENABLED\n    value: "true"\n',
+        '  - name: LISTEN_PREVIEW_BATCH_CUSTODY_ENABLED\n    value: "false"\n',
+    )
+    assert gate.validate_preflight(chart_fixture) == []
+
+
+def test_web_batch_cohort_is_listen_admission_only(gate: SimpleNamespace, monkeypatch) -> None:
+    assert gate.validate_preflight(REPO_ROOT) == []
+    # Removing the reviewed listen-only classification must reject the chart binding.
+    monkeypatch.setitem(
+        gate.LISTEN_ONLY_ALLOWED,
+        'prod',
+        gate.LISTEN_ONLY_ALLOWED['prod'] - {'SERVER_BATCH_ONLY_WEB_PERCENT'},
+    )
+    assert any('SERVER_BATCH_ONLY_WEB_PERCENT' in error for error in gate.validate_preflight(REPO_ROOT))
+
+
+@pytest.mark.parametrize('environment', ['dev', 'prod'])
+@pytest.mark.parametrize(
+    'chart,key',
+    [
+        ('pusher', 'PUSHER_RECORD_SEAL_PENDING_RETRY_BOUND_ENABLED'),
+        ('backend-listen', 'RECORD_SEAL_REPAIR_FRESH_ENABLED'),
+    ],
+)
+def test_quality_switch_binding_cannot_disappear_from_its_owning_cohost(gate, chart_fixture, environment, chart, key):
+    values = chart_fixture / 'backend/charts' / chart / f'{environment}_omi_{chart.replace("-", "_")}_values.yaml'
+    replace_once(values, f'  - name: {key}\n    value: "true"\n', '')
+    assert any(key in error and 'no longer' in error for error in gate.validate_preflight(chart_fixture))

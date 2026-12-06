@@ -2,6 +2,11 @@ import { getIdToken } from './firebase';
 import { version as webAppVersion } from '../../package.json';
 import { getWebDeviceIdHash } from './clientDevice';
 import {
+  parseStorefront,
+  type PlanStorefront,
+  type StorefrontTrigger,
+} from './planStorefront';
+import {
   invalidateCache,
   invalidationPatterns,
   fetchWithCache,
@@ -32,6 +37,8 @@ import type {
   ActionItemsResponse,
   FairUseStatusResponse,
   StoreRecordingPermissionResponse,
+  ClientFlagsResponse,
+  ConnectorAccess,
 } from './omiApi.generated';
 import {
   normalizeKnowledgeLedgerMemories,
@@ -62,6 +69,20 @@ import type {
 
 // Always use proxy to avoid CORS (browser → proxy → api.omi.me)
 const API_BASE_URL = '/api/proxy';
+
+/** Retain the status for safe endpoint-specific recovery messages. */
+export class ApiHttpError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+    public readonly state?: string,
+    /** The server's own `detail` sentence, when it sent one. */
+    public readonly detail?: string,
+  ) {
+    super(message);
+    this.name = 'ApiHttpError';
+  }
+}
 
 /**
  * Make an authenticated API request
@@ -119,9 +140,24 @@ async function fetchWithAuthResponse<T>(
       }
 
       if (response.status === 401) {
-        throw new Error('Unauthorized - please sign in again');
+        throw new ApiHttpError(401, 'Unauthorized - please sign in again');
       }
-      throw new Error(`API error: ${response.status} ${response.statusText}`);
+      let state: string | undefined;
+      let detail: string | undefined;
+      try {
+        const body = JSON.parse(errorText);
+        const value = body?.state ?? body?.detail?.state;
+        if (typeof value === 'string') state = value;
+        if (typeof body?.detail === 'string') detail = body.detail;
+      } catch {
+        /* Non-JSON errors retain their HTTP status. */
+      }
+      throw new ApiHttpError(
+        response.status,
+        `API error: ${response.status} ${response.statusText}`,
+        state,
+        detail,
+      );
     }
 
     // Handle 204 No Content responses (common for DELETE operations)
@@ -157,6 +193,37 @@ export interface GetConversationsParams {
   startDate?: Date;
   endDate?: Date;
   folderId?: string;
+  starred?: boolean;
+}
+
+/** Flags owned by Omi's flag store for this account; unlisted keys keep reading PostHog. */
+/** Missing/error confirmation keeps the previous Home failure rows. */
+export async function getHomeFailurePlacement(): Promise<boolean> {
+  const snapshot = await fetchWithAuth<import('./omiApi.generated').PendingWorkSnapshot>(
+    '/v1/pending-work',
+  );
+  return snapshot.enabled === true && snapshot.home_processing_today === true;
+}
+
+export async function getAttentionItems(): Promise<{
+  enabled?: boolean;
+  items: import('./attentionItems').AttentionItem[];
+}> {
+  return fetchWithAuth('/v1/attention-items');
+}
+
+export async function retryAttentionItem(
+  id: string,
+  key: string,
+): Promise<{ operation_id: string; state: string }> {
+  return fetchWithAuth(`/v1/attention-items/${encodeURIComponent(id)}/retry`, {
+    method: 'POST',
+    headers: { 'Idempotency-Key': key },
+  });
+}
+
+export async function getClientFlags(): Promise<ClientFlagsResponse> {
+  return fetchWithAuth<ClientFlagsResponse>('/v1/flags?surface=web-app');
 }
 
 export async function getConversations(
@@ -170,6 +237,7 @@ export async function getConversations(
     startDate,
     endDate,
     folderId,
+    starred,
   } = params;
 
   const queryParams = new URLSearchParams({
@@ -189,6 +257,10 @@ export async function getConversations(
 
   if (folderId) {
     queryParams.set('folder_id', folderId);
+  }
+
+  if (starred !== undefined) {
+    queryParams.set('starred', starred.toString());
   }
 
   return fetchWithAuth<Conversation[]>(`/v1/conversations?${queryParams}`);
@@ -467,10 +539,11 @@ export async function toggleActionItemCompleted(
 export async function updateActionItemDueDate(
   id: string,
   due_at: string | null,
+  due?: ActionItem['due'],
 ): Promise<void> {
   await fetchWithAuth(`/v1/action-items/${id}`, {
     method: 'PATCH',
-    body: JSON.stringify({ due_at }),
+    body: JSON.stringify({ due_at, ...(due === undefined ? {} : { due }) }),
   });
 }
 
@@ -509,40 +582,25 @@ export interface GetMemoriesParams {
   offset?: number;
   categories?: MemoryCategory[];
   cursor?: string;
-  view?: MemoryView;
 }
-
-/** Server-selected memory presentation. The server remains authoritative for
- * ordering and eligibility; the web client only selects the read surface. */
-export type MemoryView = 'useful_now' | 'history' | 'all';
 
 export interface MemoriesPage {
   memories: Memory[];
   nextCursor: string | null;
   truncated: boolean;
-  /** `null` means this server predates the beta capability header. */
-  beliefEnabled: boolean | null;
-}
-
-function headerBoolean(response: Response, name: string): boolean | null {
-  const value = response.headers.get(name)?.trim().toLowerCase();
-  if (value === 'true') return true;
-  if (value === 'false') return false;
-  return null;
 }
 
 /** Read one server-ordered page and retain pagination/capability receipts. */
 export async function getMemoriesPage(
   params: GetMemoriesParams = {},
 ): Promise<MemoriesPage> {
-  const { limit = 100, offset = 0, cursor, view } = params;
+  const { limit = 100, offset = 0, cursor } = params;
 
   const queryParams = new URLSearchParams({
     limit: limit.toString(),
     offset: cursor ? '0' : offset.toString(),
   });
   if (cursor) queryParams.set('cursor', cursor);
-  if (view) queryParams.set('view', view);
 
   const { data: raw, response } = await fetchWithAuthResponse<unknown>(
     `/v3/memories?${queryParams}`,
@@ -551,7 +609,6 @@ export async function getMemoriesPage(
     memories: normalizeKnowledgeLedgerMemories(raw),
     nextCursor: response.headers.get('X-Omi-Memory-Next-Cursor'),
     truncated: response.headers.get('X-Omi-List-Truncated')?.toLowerCase() === 'true',
-    beliefEnabled: headerBoolean(response, 'X-Omi-Memory-Belief-Enabled'),
   };
 }
 
@@ -570,7 +627,7 @@ export async function getMemories(params: GetMemoriesParams = {}): Promise<Memor
 
 /**
  * Find memories by id. The backend has no memory-by-id read, so this walks the
- * owner-wide `all` view and stops once every id is found. `complete` is false
+ * owner-wide list and stops once every id is found. `complete` is false
  * when the walk stopped early (page cap, truncated read): an id missing then
  * may still exist and must not be reported as deleted.
  */
@@ -587,7 +644,7 @@ export async function findMemoriesByIds(
   let cursor: string | undefined;
   const seenCursors = new Set<string>();
   for (let page = 0; page < maxPages; page++) {
-    const result = await fetchPage({ limit, offset, cursor, view: 'all' });
+    const result = await fetchPage({ limit, offset, cursor });
     for (const memory of result.memories) {
       if (wanted.has(memory.id)) found.set(memory.id, memory);
     }
@@ -683,21 +740,6 @@ export async function reviewMemory(id: string, accept: boolean): Promise<void> {
   await fetchWithAuth(`/v3/memories/${id}/review?value=${accept}`, {
     method: 'POST',
   });
-}
-
-export type MemoryUseAction = 'suppress' | 'allow' | 'useful';
-
-/** Record an owner's use preference without deleting or rewriting the memory. */
-export async function setMemoryUse(
-  id: string,
-  action: MemoryUseAction,
-  feedbackId: string,
-): Promise<void> {
-  await fetchWithAuth(`/v3/memories/${id}/use`, {
-    method: 'POST',
-    body: JSON.stringify({ action, feedback_id: feedbackId }),
-  });
-  invalidateCache(invalidationPatterns.memories);
 }
 
 // ============================================================================
@@ -1116,6 +1158,17 @@ export async function sendMessageStream(
 
   if (!response.ok) {
     const errorText = await response.text().catch(() => 'No error body');
+    if (response.status === 402) {
+      try {
+        const pause = JSON.parse(errorText)?.detail?.chat_at_cap;
+        if (pause?.state === 'paused' && pause.trigger === 'usage_budget') {
+          window.dispatchEvent(new CustomEvent('omi-chat-paused', { detail: pause }));
+          throw new Error(pause.title);
+        }
+      } catch (error) {
+        if (error instanceof Error && !(error instanceof SyntaxError)) throw error;
+      }
+    }
     console.error('Send message error:', response.status, errorText);
     throw new Error(`Failed to send message: ${response.status}`);
   }
@@ -1777,13 +1830,17 @@ export async function deleteDailySummary(id: string): Promise<void> {
 }
 
 /**
- * Generate a test daily summary for a specific date
+ * Generate or return a recap without requiring or sending push notifications.
  */
-export async function generateTestDailySummary(date: string): Promise<DailySummary> {
-  return fetchWithAuth<DailySummary>('/v1/users/daily-summary-settings/test', {
+export async function createDailySummary(date: string): Promise<DailySummary> {
+  const recap = await fetchWithAuth<DailySummary>('/v1/users/daily-summaries', {
     method: 'POST',
     body: JSON.stringify({ date }),
   });
+  if (!recap || typeof recap.id !== 'string' || !recap.id || recap.date !== date) {
+    throw new Error('Invalid recap response');
+  }
+  return recap;
 }
 
 /**
@@ -1963,6 +2020,22 @@ export async function getAvailablePlans(): Promise<AvailablePlansResponse | null
 }
 
 /**
+ * Ladder-v1 plans sheet payload (`GET /v2/payments/plans`). Throws on any
+ * failure so the sheet shows its error state; there is no fallback catalog.
+ */
+export async function getStorefront(params: {
+  source: string;
+  trigger?: StorefrontTrigger | null;
+  locale?: string;
+}): Promise<PlanStorefront> {
+  const query = new URLSearchParams({ source: params.source });
+  if (params.trigger) query.set('trigger', params.trigger);
+  if (params.locale) query.set('locale', params.locale);
+  const raw = await fetchWithAuth<unknown>(`/v2/payments/plans?${query.toString()}`);
+  return parseStorefront(raw);
+}
+
+/**
  * Create a checkout session for subscription
  */
 export async function createCheckoutSession(
@@ -1979,8 +2052,16 @@ export async function createCheckoutSession(
     return response;
   } catch (error) {
     console.error('createCheckoutSession error:', error);
-    return null;
+    throw error;
   }
+}
+
+/** Apply a promotion code to the current subscription, including during a free trial. */
+export async function redeemCode(code: string): Promise<RedeemCodeResponse> {
+  return fetchWithAuth<RedeemCodeResponse>('/v1/payments/redeem-code', {
+    method: 'POST',
+    body: JSON.stringify({ code }),
+  });
 }
 
 /**
@@ -2000,13 +2081,21 @@ export async function upgradeSubscription(
     return response;
   } catch (error) {
     console.error('upgradeSubscription error:', error);
-    return null;
+    throw error;
   }
 }
 
 /**
  * Cancel subscription
  */
+const cancelSubscriptionRefusalDetails = new Set([
+  'No active Stripe subscription found.',
+  'Stripe subscription not found.',
+  "Your prepaid plan ends on its own and nothing will be charged. It can't be changed until it ends.",
+  'Your Omi Pro subscription is billed through Google Play. ' +
+    'Manage or cancel it in Google Play: https://play.google.com/store/account/subscriptions',
+]);
+
 export async function cancelSubscription(): Promise<CancelSubscriptionResponse | null> {
   try {
     const response = await fetchWithAuth<CancelSubscriptionResponse>(
@@ -2018,6 +2107,15 @@ export async function cancelSubscription(): Promise<CancelSubscriptionResponse |
     return response;
   } catch (error) {
     console.error('cancelSubscription error:', error);
+    if (
+      error instanceof ApiHttpError &&
+      error.status >= 400 &&
+      error.status < 500 &&
+      error.detail &&
+      cancelSubscriptionRefusalDetails.has(error.detail)
+    ) {
+      return { status: 'error', message: error.detail };
+    }
     return null;
   }
 }
@@ -2118,7 +2216,7 @@ export async function assignBulkTranscriptSegments(
  * (backend returns HTTP 402 for `/segments/text` on gated accounts).
  */
 export class SegmentEditPlanRequiredError extends Error {
-  constructor(message = 'Editing the transcript requires the Unlimited plan.') {
+  constructor(message = 'Editing the transcript requires Omi Pro.') {
     super(message);
     this.name = 'SegmentEditPlanRequiredError';
   }
@@ -2196,6 +2294,7 @@ import type {
   UpgradeSubscriptionResponse,
   CancelSubscriptionResponse,
   CustomerPortalResponse,
+  RedeemCodeResponse,
 } from '@/types/user';
 
 /** Get user's developer API keys; opt into errors for settings. */
@@ -2251,11 +2350,46 @@ export async function getMcpApiKeys(
   }
 }
 
+/** Offline fallback for older/unavailable scope-contract endpoints. */
+export const MCP_READ_ONLY_SCOPES = [
+  'memories.read',
+  'conversations.read',
+  'action_items.read',
+  'goals.read',
+] as const;
+
+async function getMcpDefaultScopes(): Promise<readonly string[]> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    const contract = await fetchWithAuth<ConnectorAccess>('/v1/mcp/keys/scopes', {
+      signal: controller.signal,
+    });
+    if (
+      Array.isArray(contract.default_scopes) &&
+      contract.default_scopes.length > 0 &&
+      contract.default_scopes.every((scope) => typeof scope === 'string')
+    ) {
+      return contract.default_scopes;
+    }
+  } catch {
+    // Older/offline backends keep the existing explicit read-only request.
+  } finally {
+    clearTimeout(timeout);
+  }
+  console.warn('MCP scope contract unavailable; using read-only fallback');
+  return MCP_READ_ONLY_SCOPES;
+}
+
 /** Create a new MCP API key */
-export async function createMcpApiKey(name: string): Promise<McpApiKey> {
+export async function createMcpApiKey(
+  name: string,
+  scopes?: readonly string[],
+): Promise<McpApiKey> {
+  const requestedScopes = scopes ?? (await getMcpDefaultScopes());
   return fetchWithAuth<McpApiKey>('/v1/mcp/keys', {
     method: 'POST',
-    body: JSON.stringify({ name }),
+    body: JSON.stringify({ name, scopes: requestedScopes }),
   });
 }
 
@@ -2272,25 +2406,93 @@ export async function deleteMcpApiKey(keyId: string): Promise<void> {
 // Data Export & Knowledge Graph
 // ============================================================================
 
-/**
- * Export all user data as a downloadable JSON blob (streamed from backend).
- */
+const EXPORT_ROUTE = '/v1/users/export';
+// Match the backend's final bytes, including the closing brace.
+const EXPORT_COMPLETION_SUFFIX = new TextEncoder().encode(
+  ',\n  "export_complete": true\n}\n',
+);
+
+const EXPORT_ERROR_MESSAGES = {
+  timeout: 'Data export timed out. Please try again.',
+  incomplete: 'The data export was interrupted. Please try again.',
+  failed: 'Failed to export data. Please try again.',
+} as const;
+
+export class DataExportError extends Error {
+  constructor(
+    public readonly reason: keyof typeof EXPORT_ERROR_MESSAGES,
+    public readonly status?: number,
+  ) {
+    super(EXPORT_ERROR_MESSAGES[reason]);
+    this.name = 'DataExportError';
+  }
+}
+
+function hasExportCompletionSuffix(chunks: readonly Uint8Array[]): boolean {
+  let remaining = EXPORT_COMPLETION_SUFFIX.length;
+  for (let i = chunks.length - 1; i >= 0 && remaining > 0; i--) {
+    const chunk = chunks[i];
+    for (let j = chunk.length - 1; j >= 0 && remaining > 0; j--) {
+      if (chunk[j] !== EXPORT_COMPLETION_SUFFIX[--remaining]) return false;
+    }
+  }
+  return remaining === 0;
+}
+
+/** Read the streamed export and build the download only after a complete response. */
 export async function exportAllData(): Promise<Blob> {
-  const token = await getIdToken();
-  if (!token) {
-    throw new Error('Not authenticated');
+  let status: number | undefined;
+  try {
+    const token = await getIdToken();
+    if (!token) throw new DataExportError('failed');
+
+    const response = await fetch(`${API_BASE_URL}${EXPORT_ROUTE}?stream=true`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    status = response.status;
+    if (status !== 200) {
+      void response.body?.cancel().catch(() => {});
+      throw new DataExportError(
+        status === 504 || status === 408 ? 'timeout' : 'failed',
+        status,
+      );
+    }
+    if (!response.body) throw new DataExportError('incomplete', status);
+
+    const reader = response.body.getReader();
+    const chunks: Uint8Array<ArrayBuffer>[] = [];
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value.length > 0) chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    if (!hasExportCompletionSuffix(chunks))
+      throw new DataExportError('incomplete', status);
+    return new Blob(chunks, {
+      type: response.headers.get('content-type') || 'application/json',
+    });
+  } catch (error) {
+    const failure =
+      error instanceof DataExportError
+        ? error
+        : new DataExportError(
+            error instanceof Error && error.name === 'TimeoutError'
+              ? 'timeout'
+              : status === 200
+              ? 'incomplete'
+              : 'failed',
+            status,
+          );
+    console.error(
+      `GET ${EXPORT_ROUTE} status=${status ?? 'unavailable'} export=${failure.reason}`,
+    );
+    throw failure;
   }
-  const response = await fetch(`${API_BASE_URL}/v1/users/export`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (!response.ok) {
-    throw new Error(`Export failed: ${response.status} ${response.statusText}`);
-  }
-  const blob = await response.blob();
-  if (blob.size === 0) {
-    throw new Error('Export failed: server returned an empty file');
-  }
-  return blob;
 }
 
 /**

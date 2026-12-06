@@ -3,20 +3,31 @@ Tools for accessing Google Calendar events.
 """
 
 import asyncio
+import traceback
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple, cast
-from zoneinfo import ZoneInfo
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+from urllib.parse import quote
 
 import httpx
 from langchain_core.tools import tool  # type: ignore[reportUnknownVariableType]  # langchain @tool decorator partially typed
 from langchain_core.runnables import RunnableConfig
 
-import database.notifications as notification_db
+from utils.model_text import (
+    UNTRUSTED_LEGEND,
+    count_header,
+    format_date,
+    format_instant,
+    format_span,
+    truncation_note,
+)
+from utils.observability.fallback import record_fallback
+from utils.user_clock import clock_for_config
 from models.calendar_mutation import (
     CalendarMutationResult,
     event_title as calendar_event_title,
     format_deleted_calendar_events,
 )
+from utils.conversations.datetime_utils import coerce_utc_datetime
 from utils.executors import db_executor, run_blocking
 from utils.http_client import get_auth_client
 from utils.retrieval.tools.integration_base import (
@@ -36,46 +47,22 @@ from utils.retrieval.tools.google_utils import google_api_request, GoogleAPIErro
 # Import shared Google utilities
 from utils.retrieval.tools.google_utils import refresh_google_token
 
-from utils.log_sanitizer import sanitize, sanitize_pii
+from utils.log_sanitizer import sanitize, sanitize_pii, sanitize_provider_error
 import logging
+
+from utils.retrieval.tools.calendar_render import render_calendar_event
+from utils.retrieval.google_calendar_selection import event_path, event_reference, read_ids
+from utils.retrieval import google_calendar_catalog_cache
 
 logger = logging.getLogger(__name__)
 
 
-def _resolve_display_tz(tz: Optional[str]) -> Tuple[Any, str]:
-    """Return ``(tzinfo, label)`` for rendering event times in the user's timezone,
-    falling back to UTC on a missing or invalid zone (issue #4643)."""
-    if tz:
-        try:
-            return ZoneInfo(tz), tz
-        except Exception:
-            pass
-    return timezone.utc, "UTC"
-
-
-def _format_event_dt(dt: datetime, display_tz: Any, tz_label: str) -> str:
-    """Render a calendar event datetime in the user's timezone with a label.
-
-    Google event times are tz-aware; a naive value is treated as UTC so the chat
-    model never sees an unlabeled wall-clock time and mislabels the time of day.
-    """
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return f"{dt.astimezone(display_tz).strftime('%Y-%m-%d %H:%M:%S')} {tz_label}"
-
-
-async def _get_user_display_tz(uid: str) -> Tuple[Any, str]:
-    """Return ``(tzinfo, label)`` for the user's timezone, read off the event loop.
-
-    A timezone lookup failure must never abort the calendar tool, so fall back to
-    UTC and let the events still render (issue #4643).
-    """
-    try:
-        tz = await run_blocking(db_executor, notification_db.get_user_time_zone, uid)
-    except Exception as tz_error:
-        logger.warning(f"get_calendar_events_tool - timezone lookup failed, formatting in UTC: {tz_error}")
-        tz = None
-    return _resolve_display_tz(tz)
+def _log_failure(context: str, error: BaseException) -> None:
+    """Log a failure without its message or traceback, which can carry provider or user text."""
+    frames = traceback.extract_tb(error.__traceback__)
+    filename = frames[-1].filename.replace('\\', '/').rsplit('/', 1)[-1] if frames else ''
+    where = f" at {filename}:{frames[-1].lineno} in {frames[-1].name}" if frames else ""
+    logger.error("%s: %s%s", context, sanitize_provider_error(error), where)
 
 
 async def search_google_contacts(access_token: str, query: str) -> Optional[str]:
@@ -126,9 +113,9 @@ async def search_google_contacts(access_token: str, query: str) -> Optional[str]
             error_body = response.text[:200] if response.text else "No error body"
             logger.error(f"⚠️ Google Contacts API error {response.status_code}: {sanitize(error_body)}")
     except httpx.HTTPError as e:
-        logger.error(f"⚠️ Network error searching My Contacts: {e}")
+        _log_failure("Network error searching My Contacts", e)
     except Exception as e:
-        logger.error(f"⚠️ Error searching My Contacts: {e}")
+        _log_failure("Error searching My Contacts", e)
 
     # If not found in My Contacts, search in "Other Contacts"
     try:
@@ -146,7 +133,7 @@ async def search_google_contacts(access_token: str, query: str) -> Optional[str]
             # Wait a moment for cache to update (not strictly necessary but recommended)
             await asyncio.sleep(0.5)
         except Exception as warmup_error:
-            logger.error(f"⚠️ Other Contacts warm-up failed (non-critical): {warmup_error}")
+            _log_failure("Other Contacts warm-up failed (non-critical)", warmup_error)
 
         # Now perform the actual search
         response = await client.get(
@@ -191,9 +178,9 @@ async def search_google_contacts(access_token: str, query: str) -> Optional[str]
                 f"⚠️ Google Contacts API (Other Contacts) error {response.status_code}: {sanitize(error_body)}"
             )
     except httpx.HTTPError as e:
-        logger.error(f"⚠️ Network error searching Other Contacts: {e}")
+        _log_failure("Network error searching Other Contacts", e)
     except Exception as e:
-        logger.error(f"⚠️ Error searching Other Contacts: {e}")
+        _log_failure("Error searching Other Contacts", e)
 
     logger.info(f"⚠️ No contacts found in My Contacts or Other Contacts for: {sanitize_pii(query)}")
     return None
@@ -258,8 +245,8 @@ async def create_google_calendar_event(
         end_time_utc = end_time.replace(tzinfo=timezone.utc)
 
     # Format times in RFC3339 format (UTC)
-    start_time_str = start_time_utc.strftime('%Y-%m-%dT%H:%M:%SZ')
-    end_time_str = end_time_utc.strftime('%Y-%m-%dT%H:%M:%SZ')
+    start_time_str = start_time_utc.strftime('%Y-%m-%dT%H:%M:%SZ')  # not-model-facing: Google Calendar API parameter
+    end_time_str = end_time_utc.strftime('%Y-%m-%dT%H:%M:%SZ')  # not-model-facing: Google Calendar API parameter
 
     # Build event body
     event_body: Dict[str, Any] = {
@@ -309,9 +296,10 @@ async def get_google_calendar_event(access_token: str, event_id: str) -> Dict[st
 
     event_data = await google_api_request(
         "GET",
-        f'https://www.googleapis.com/calendar/v3/calendars/primary/events/{event_id}',
+        event_path(event_id),
         access_token,
     )
+    event_data['id'] = event_id
     return event_data
 
 
@@ -354,7 +342,9 @@ async def update_google_calendar_event(
             start_time_utc = start_time.astimezone(timezone.utc)
         else:
             start_time_utc = start_time.replace(tzinfo=timezone.utc)
-        start_time_str = start_time_utc.strftime('%Y-%m-%dT%H:%M:%SZ')
+        start_time_str = start_time_utc.strftime(  # not-model-facing: Google Calendar API parameter
+            '%Y-%m-%dT%H:%M:%SZ'
+        )
         event_body['start'] = {
             'dateTime': start_time_str,
             'timeZone': 'UTC',
@@ -365,7 +355,7 @@ async def update_google_calendar_event(
             end_time_utc = end_time.astimezone(timezone.utc)
         else:
             end_time_utc = end_time.replace(tzinfo=timezone.utc)
-        end_time_str = end_time_utc.strftime('%Y-%m-%dT%H:%M:%SZ')
+        end_time_str = end_time_utc.strftime('%Y-%m-%dT%H:%M:%SZ')  # not-model-facing: Google Calendar API parameter
         event_body['end'] = {
             'dateTime': end_time_str,
             'timeZone': 'UTC',
@@ -387,10 +377,11 @@ async def update_google_calendar_event(
 
     updated = await google_api_request(
         "PATCH",
-        f'https://www.googleapis.com/calendar/v3/calendars/primary/events/{event_id}',
+        event_path(event_id),
         access_token,
         body=event_body,
     )
+    updated['id'] = event_id
     return updated
 
 
@@ -409,7 +400,7 @@ async def delete_google_calendar_event(access_token: str, event_id: str) -> bool
 
     await google_api_request(
         "DELETE",
-        f'https://www.googleapis.com/calendar/v3/calendars/primary/events/{event_id}',
+        event_path(event_id),
         access_token,
         allow_204=True,
     )
@@ -422,61 +413,129 @@ async def get_google_calendar_events(
     time_max: Optional[datetime] = None,
     max_results: int = 10,
     search_query: Optional[str] = None,
+    *,
+    uid: Optional[str] = None,
+    selections: Optional[Dict[str, Any]] = None,
+    on_degraded: Optional[Callable[[], None]] = None,
 ) -> List[Dict[str, Any]]:
-    """
-    Fetch events from Google Calendar API.
+    try:
+        async with asyncio.timeout(20):
+            return await _get_selected_calendar_events(
+                access_token,
+                time_min,
+                time_max,
+                max_results,
+                search_query,
+                uid=uid,
+                selections=selections,
+                on_degraded=on_degraded,
+            )
+    except GoogleAPIError:
+        if uid:
+            google_calendar_catalog_cache.invalidate(uid)
+        raise
 
-    Args:
-        access_token: Google Calendar access token
-        time_min: Minimum time for events (defaults to now)
-        time_max: Maximum time for events (defaults to 7 days from now)
-        max_results: Maximum number of events to return
-        search_query: Optional search query to filter events by title, description, attendees, etc.
 
-    Returns:
-        List of calendar events
+async def _get_selected_calendar_events(
+    access_token: str,
+    time_min: Optional[datetime] = None,
+    time_max: Optional[datetime] = None,
+    max_results: int = 10,
+    search_query: Optional[str] = None,
+    *,
+    uid: Optional[str] = None,
+    selections: Optional[Dict[str, Any]] = None,
+    on_degraded: Optional[Callable[[], None]] = None,
+) -> List[Dict[str, Any]]:
+    """Read only the owner's selected calendars, globally ordered and bounded.
+
+    Each calendar has its own pagination cursor. Calendar-qualified references
+    preserve identity through linking, import dedupe and later event mutations.
+    Callers without an Omi owner retain the legacy primary-only helper contract.
     """
     now = datetime.now(timezone.utc)
     time_min = (time_min or now).astimezone(timezone.utc)
     time_max = (time_max or (time_min + timedelta(days=7))).astimezone(timezone.utc)
-
-    # Format times in RFC3339 format (UTC)
-    time_min_str = time_min.strftime('%Y-%m-%dT%H:%M:%SZ')
-    time_max_str = time_max.strftime('%Y-%m-%dT%H:%M:%SZ')
-
-    params: Dict[str, Any] = {
-        'timeMin': time_min_str,
-        'timeMax': time_max_str,
-        'singleEvents': 'true',
-        'orderBy': 'startTime',
-        'maxResults': 2500,
-    }
-    if search_query:
-        params['q'] = search_query
-
-    events: List[Dict[str, Any]] = []
-    page = None
-
-    while True:
-        if page:
+    calendars = await read_ids(uid, access_token, selections, on_degraded) if uid else ['primary']
+    collected: List[Dict[str, Any]] = []
+    for calendar_id in calendars:
+        params: Dict[str, Any] = {
+            'timeMin': time_min.strftime('%Y-%m-%dT%H:%M:%SZ'),  # not-model-facing: Google API
+            'timeMax': time_max.strftime('%Y-%m-%dT%H:%M:%SZ'),  # not-model-facing: Google API
+            'singleEvents': 'true',
+            'orderBy': 'startTime',
+            'maxResults': min(max(max_results, 1), 2500),
+        }
+        if search_query:
+            params['q'] = search_query
+        events: List[Dict[str, Any]] = []
+        seen_pages: set[str] = set()
+        seen_ids: set[str] = set()
+        for _ in range(100):
+            try:
+                data = await google_api_request(
+                    'GET',
+                    f'https://www.googleapis.com/calendar/v3/calendars/{quote(calendar_id, safe="")}/events',
+                    access_token,
+                    params=params,
+                )
+            except GoogleAPIError as error:
+                # A 403 is also how Google reports quota exhaustion, which is
+                # transient and not a lost grant. Dropping the calendar there
+                # would return a partial read as a successful one.
+                if calendar_id != 'primary' and error.status_code in {403, 404, 410} and not error.is_quota_error:
+                    if uid:
+                        google_calendar_catalog_cache.invalidate(uid)
+                    # The read still returns the remaining calendars, so the
+                    # caller reports success. Record the degradation, otherwise
+                    # sync-success telemetry cannot be distinguished from a
+                    # complete read that is missing a selected calendar.
+                    record_fallback(
+                        component='calendar_read',
+                        from_mode='selected_calendars',
+                        to_mode='reachable_selected_calendars',
+                        reason='not_authorized' if error.status_code == 403 else 'unavailable',
+                        outcome='degraded',
+                        log=logger,
+                    )
+                    if on_degraded is not None:
+                        on_degraded()
+                    # Access can disappear after catalog enumeration. Keep other
+                    # selected calendars; never substitute an unselected primary.
+                    break
+                raise
+            for row in data.get('items', []):
+                if not isinstance(row, dict):
+                    continue
+                provider_id = row.get('id')
+                if isinstance(provider_id, str):
+                    if provider_id in seen_ids:
+                        continue
+                    seen_ids.add(provider_id)
+                event = dict(row)
+                if calendar_id != 'primary' and isinstance(provider_id, str):
+                    event['id'] = event_reference(calendar_id, provider_id)
+                events.append(event)
+            page = data.get('nextPageToken')
+            if len(events) >= max_results or not page:
+                break
+            if not isinstance(page, str) or page in seen_pages:
+                raise ValueError('invalid_calendar_event_pagination')
+            seen_pages.add(page)
             params['pageToken'] = page
+        else:
+            raise ValueError('calendar_event_page_limit_exceeded')
+        collected.extend(events[:max_results])
+    if len(calendars) > 1:
 
-        data = await google_api_request(
-            "GET",
-            'https://www.googleapis.com/calendar/v3/calendars/primary/events',
-            access_token,
-            params=params,
-        )
-        events.extend(data.get('items', []))
+        def starts_at(event: Dict[str, Any]) -> datetime:
+            start = event.get('start') or {}
+            return coerce_utc_datetime(start.get('dateTime') or start.get('date')) or datetime.max.replace(
+                tzinfo=timezone.utc
+            )
 
-        if len(events) >= max_results:
-            return events[:max_results]
-
-        page = data.get('nextPageToken')
-        if not page:
-            break
-
-    return events[:max_results]
+        collected.sort(key=starts_at)
+    return collected[:max_results]
 
 
 @tool
@@ -537,6 +596,7 @@ async def get_calendar_events_tool(
             return access_err
         if uid is None or integration is None or access_token is None:
             return "Google Calendar access token not found."
+        clock = clock_for_config(config, uid)
 
         max_results = ensure_capped(max_results, 50, "⚠️ get_calendar_events_tool - max_results capped from {} to {}")
 
@@ -559,32 +619,46 @@ async def get_calendar_events_tool(
         if err:
             return err
 
+        requested_time_min = time_min
+        requested_time_max = time_max
+        range_widened = False
+        defaulted_search_range = False
+        search_range_label = ""
+
         # If search_query is provided, expand date range to ensure we don't miss events
         # Default to searching back 1 year if no dates provided, or expand range if dates are too narrow
         if search_query:
             now = datetime.now(timezone.utc)
             if time_max is None:
-                time_max = now
+                # Like the non-search default, run at least 7 days past start_date and never end before now:
+                # a future start_date ("upcoming meetings with Andy") must not get an end in its own past.
+                time_max = max(now, time_min + timedelta(days=7)) if time_min else now
             if time_min is None:
                 # Default to 1 year back when searching
                 time_min = time_max - timedelta(days=365)
-                logger.info(
-                    f"📅 search_query provided, defaulting to 1 year range: {time_min.strftime('%Y-%m-%d')} to {time_max.strftime('%Y-%m-%d')}"
-                )
+                defaulted_search_range = requested_time_min is None and requested_time_max is None
+                range_widened = not defaulted_search_range
+                logger.info("📅 search_query provided, defaulting to 1 year range")
             else:
                 # If dates are provided but range is less than 6 months, expand to at least 6 months
                 days_range = (time_max - time_min).days
                 if days_range < 180:  # Less than 6 months
                     # Expand backwards from time_max to ensure at least 6 months
                     time_min = time_max - timedelta(days=180)
-                    logger.info(
-                        f"📅 search_query provided, expanding date range to 6 months: {time_min.strftime('%Y-%m-%d')} to {time_max.strftime('%Y-%m-%d')}"
-                    )
+                    range_widened = True
+                    logger.info("📅 search_query provided, expanding date range to 6 months")
                 elif days_range < 365:  # Less than 1 year, expand to 1 year
                     time_min = time_max - timedelta(days=365)
-                    logger.info(
-                        f"📅 search_query provided, expanding date range to 1 year: {time_min.strftime('%Y-%m-%d')} to {time_max.strftime('%Y-%m-%d')}"
-                    )
+                    range_widened = True
+                    logger.info("📅 search_query provided, expanding date range to 1 year")
+
+            search_range_label = f"Searched {format_date(time_min, clock)} – {format_date(time_max, clock)}"
+            if range_widened:
+                search_range_label += " (widened from the requested range to find matches)"
+            elif defaulted_search_range:
+                search_range_label += " (defaulted to a one-year range for search_query)"
+            elif requested_time_min is None or requested_time_max is None:
+                search_range_label += " (the missing bound was set to the current time)"
 
         telemetry_context = IntegrationTelemetryContext(
             integration_name=GOOGLE_CALENDAR,
@@ -594,23 +668,25 @@ async def get_calendar_events_tool(
         emit_sync_attempted(telemetry_context)
 
         # Fetch events with smart date range handling
+        days_range = (time_max - time_min).days if time_min and time_max else 0
+        order = "newest first" if not search_query and days_range > 30 else "soonest first"
         try:
-            # Calculate date range
-            days_range = (time_max - time_min).days if time_min and time_max else 0
-
             # If search_query is provided, use single API call (server-side filtering is efficient)
             # Otherwise, for large date ranges (>30 days), use iterative search
             if search_query:
                 # With search_query, Google Calendar API filters server-side, so we can search entire range at once
                 logger.info(f"📅 search_query provided, using single API call for {days_range} day range")
                 events = await get_google_calendar_events(
+                    uid=uid,
                     access_token=access_token,
                     time_min=time_min,
                     time_max=time_max,
                     max_results=max_results,
                     search_query=search_query,
                 )
-            elif days_range > 30:
+            elif days_range > 30 and time_max is not None and time_max <= datetime.now(timezone.utc):
+                # Most-recent-first only suits a range that has already ended. A range reaching into the
+                # future ("next two months") takes the plain read below, so its soonest events come first.
                 logger.info(
                     f"📅 Large date range ({days_range} days), using iterative search starting from most recent"
                 )
@@ -632,12 +708,11 @@ async def get_calendar_events_tool(
                     if time_min and search_start < time_min:
                         search_start = time_min
 
-                    logger.info(
-                        f"📅 Searching window {months_back + 1}: {search_start.strftime('%Y-%m-%d')} to {search_end.strftime('%Y-%m-%d')}"
-                    )
+                    logger.info("📅 Searching calendar window %s", months_back + 1)
 
                     # Fetch events for this window
                     window_events = await get_google_calendar_events(
+                        uid=uid,
                         access_token=access_token,
                         time_min=search_start,
                         time_max=search_end,
@@ -656,24 +731,15 @@ async def get_calendar_events_tool(
                     search_end = search_start
                     months_back += 1
 
-                # Sort all events by start time (most recent first) and take max_results
+                # Sort all events by start time (most recent first) and take max_results.
+                # Timestamps come back as naive (floating-time/ICS-imported) or aware strings;
+                # coerce_utc_datetime normalizes both so the sort below never compares
+                # offset-naive against offset-aware datetimes.
                 events_with_time: List[Tuple[datetime, Dict[str, Any]]] = []
                 for event in all_events:
-                    start = event.get('start', {})
-                    if 'dateTime' in start:
-                        try:
-                            start_dt = datetime.fromisoformat(start['dateTime'].replace('Z', '+00:00'))
-                            events_with_time.append((start_dt, event))
-                        except (ValueError, TypeError):
-                            events_with_time.append((datetime.min.replace(tzinfo=timezone.utc), event))
-                    elif 'date' in start:
-                        try:
-                            start_dt = datetime.fromisoformat(start['date'] + 'T00:00:00+00:00')
-                            events_with_time.append((start_dt, event))
-                        except (ValueError, TypeError):
-                            events_with_time.append((datetime.min.replace(tzinfo=timezone.utc), event))
-                    else:
-                        events_with_time.append((datetime.min.replace(tzinfo=timezone.utc), event))
+                    start = event.get('start') or {}
+                    start_dt = coerce_utc_datetime(start.get('dateTime') or start.get('date'))
+                    events_with_time.append((start_dt or datetime.min.replace(tzinfo=timezone.utc), event))
 
                 # Sort by start time descending (most recent first) and take max_results
                 events_with_time.sort(key=lambda x: x[0], reverse=True)
@@ -685,6 +751,7 @@ async def get_calendar_events_tool(
                 # For smaller ranges (<=30 days), fetch normally
                 logger.info(f"📅 Fetching calendar events with time_min={time_min}, time_max={time_max}")
                 events = await get_google_calendar_events(
+                    uid=uid,
                     access_token=access_token,
                     time_min=time_min,
                     time_max=time_max,
@@ -692,7 +759,7 @@ async def get_calendar_events_tool(
                     search_query=search_query,
                 )
         except GoogleAPIError as e:
-            logger.error(f"❌ Google API error fetching calendar events: status={e.status_code}, msg={e.message}")
+            _log_failure("Google API error fetching calendar events", e)
 
             if e.is_auth_error:
                 logger.info(f"🔄 Attempting to refresh Google Calendar token...")
@@ -700,14 +767,16 @@ async def get_calendar_events_tool(
                 if new_token:
                     try:
                         events = await get_google_calendar_events(
+                            uid=uid,
                             access_token=new_token,
                             time_min=time_min,
                             time_max=time_max,
                             max_results=max_results,
                             search_query=search_query,
                         )
+                        order = "soonest first"  # the retry reads the whole range in start-time order
                     except Exception as retry_error:
-                        logger.error(f"❌ Error after token refresh: {retry_error}", exc_info=True)
+                        _log_failure("Error after token refresh", retry_error)
                         emit_sync_failed(telemetry_context, retry_error)
                         return "Error fetching calendar events. Please try again."
                 else:
@@ -721,77 +790,59 @@ async def get_calendar_events_tool(
                 return "Google Calendar access denied. Please reconnect your Google Calendar from settings with proper permissions."
             else:
                 emit_sync_failed(telemetry_context, e)
-                return f"Error fetching calendar events: {e.message}"
+                return f"Error fetching calendar events (Google Calendar status {e.status_code}). Please try again."
         except (httpx.TimeoutException, httpx.ConnectError) as e:
-            logger.error(f"❌ Network error fetching calendar events: {e}")
+            _log_failure("Network error fetching calendar events", e)
             emit_sync_failed(telemetry_context, e)
             return "Unable to reach Google Calendar right now. Please try again in a moment."
         except Exception as e:
-            logger.error(f"❌ Unexpected error fetching calendar events: {e}", exc_info=True)
+            _log_failure("Unexpected error fetching calendar events", e)
             emit_sync_failed(telemetry_context, e)
             return "Error fetching calendar events. Please try again."
 
         if not events:
             date_info = ""
             if time_min and time_max:
-                date_info = f" between {time_min.strftime('%Y-%m-%d')} and {time_max.strftime('%Y-%m-%d')}"
+                date_info = f" between {format_date(time_min, clock)} and {format_date(time_max, clock)}"
             elif time_min:
-                date_info = f" after {time_min.strftime('%Y-%m-%d')}"
+                date_info = f" after {format_date(time_min, clock)}"
             elif time_max:
-                date_info = f" before {time_max.strftime('%Y-%m-%d')}"
+                date_info = f" before {format_date(time_max, clock)}"
 
             emit_sync_succeeded(telemetry_context, item_count=0)
-            return f"No calendar events found{date_info}."
+            searched_range = f"\n{search_range_label}" if search_range_label else ""
+            return f"No calendar events found{date_info}.{searched_range}"
 
         # Format events
-        # Render event times in the user's timezone so the chat model labels the time
-        # of day correctly (issue #4643). The tz read is sync Firestore, so offload it.
-        display_tz, tz_label = await _get_user_display_tz(uid)
-        result = f"Calendar Events ({len(events)} found):\n\n"
-
+        # Render event times in the turn's clock so the chat model sees the same zone as the prompt.
+        result = (
+            count_header(
+                "Calendar Events",
+                shown=len(events),
+                order=order,
+                more_may_exist=len(events) >= max_results,
+            )
+            + "\n"
+        )
+        if search_range_label:
+            result += search_range_label + "\n"
+        result += "\n"
         for i, event in enumerate(events, 1):
-            summary = event.get('summary', 'No title')
-            result += f"{i}. {summary}\n"
+            result += render_calendar_event(event, i, clock)
 
-            # Parse start time
-            start = event.get('start', {})
-            if 'dateTime' in start:
-                try:
-                    start_dt = datetime.fromisoformat(start['dateTime'].replace('Z', '+00:00'))
-                    result += f"   Start: {_format_event_dt(start_dt, display_tz, tz_label)}\n"
-                except (ValueError, TypeError):
-                    result += f"   Start: {start.get('dateTime', 'Unknown')}\n"
-            elif 'date' in start:
-                result += f"   Date: {start.get('date', 'Unknown')}\n"
-
-            # Parse end time
-            end = event.get('end', {})
-            if 'dateTime' in end:
-                try:
-                    end_dt = datetime.fromisoformat(end['dateTime'].replace('Z', '+00:00'))
-                    result += f"   End: {_format_event_dt(end_dt, display_tz, tz_label)}\n"
-                except (ValueError, TypeError):
-                    result += f"   End: {end.get('dateTime', 'Unknown')}\n"
-            elif 'date' in end:
-                result += f"   End Date: {end.get('date', 'Unknown')}\n"
-
-            # Add location if available
-            location = event.get('location')
-            if location:
-                result += f"   Location: {location}\n"
-
-            # Add description if available (truncated)
-            description = event.get('description', '')
-            if description:
-                desc_preview = description[:100] + '...' if len(description) > 100 else description
-                result += f"   Description: {desc_preview}\n"
-
-            result += "\n"
-
+        if len(events) >= max_results:
+            result += "\n" + truncation_note(
+                shown=len(events),
+                total=None,
+                cut=True,
+                unit="calendar events",
+                how_to_get_more="Narrow the date range or use a more specific search query for additional events.",
+            )
+        result += "\n" + UNTRUSTED_LEGEND
         emit_sync_succeeded(telemetry_context, item_count=len(events))
         return result.strip()
     except Exception as e:
-        logger.error(f"❌ Unexpected error in get_calendar_events_tool: {e}", exc_info=True)
+        _log_failure("Unexpected error in get_calendar_events_tool", e)
         if telemetry_context:
             emit_sync_failed(telemetry_context, e)
         return "An unexpected error occurred while fetching calendar events. Please try again later."
@@ -859,27 +910,28 @@ async def create_calendar_event_tool(
             return access_err
         if uid is None or integration is None or access_token is None:
             return "Google Calendar access token not found."
+        clock = clock_for_config(config, uid)
 
         # Parse start and end times
         try:
             start_dt = datetime.fromisoformat(start_time.replace('Z', '+00:00'))
             if start_dt.tzinfo is None:
                 return f"Error: start_time must include timezone in format YYYY-MM-DDTHH:MM:SS+HH:MM (e.g., '2024-01-20T14:00:00-08:00'): {start_time}"
-            logger.info(f"📅 Parsed start_time '{start_time}' as {start_dt.strftime('%Y-%m-%d %H:%M:%S %Z')}")
-        except ValueError as e:
-            return f"Error: Invalid start_time format. Expected YYYY-MM-DDTHH:MM:SS+HH:MM: {start_time} - {str(e)}"
+            logger.info("Parsed calendar start_time")
+        except ValueError:
+            return f"Error: Invalid start_time format. Expected YYYY-MM-DDTHH:MM:SS+HH:MM: {start_time}"
 
         try:
             end_dt = datetime.fromisoformat(end_time.replace('Z', '+00:00'))
             if end_dt.tzinfo is None:
                 return f"Error: end_time must include timezone in format YYYY-MM-DDTHH:MM:SS+HH:MM (e.g., '2024-01-20T15:00:00-08:00'): {end_time}"
-            logger.info(f"📅 Parsed end_time '{end_time}' as {end_dt.strftime('%Y-%m-%d %H:%M:%S %Z')}")
-        except ValueError as e:
-            return f"Error: Invalid end_time format. Expected YYYY-MM-DDTHH:MM:SS+HH:MM: {end_time} - {str(e)}"
+            logger.info("Parsed calendar end_time")
+        except ValueError:
+            return f"Error: Invalid end_time format. Expected YYYY-MM-DDTHH:MM:SS+HH:MM: {end_time}"
 
         # Validate that end_time is after start_time
         if end_dt <= start_dt:
-            return f"Error: end_time must be after start_time. Start: {start_dt.strftime('%Y-%m-%d %H:%M:%S')}, End: {end_dt.strftime('%Y-%m-%d %H:%M:%S')}"
+            return f"Error: end_time must be after start_time. Requested span: {format_span(start_dt, end_dt, clock)}"
 
         # Parse and resolve attendees if provided
         attendee_list: Optional[List[str]] = None
@@ -919,8 +971,7 @@ async def create_calendar_event_tool(
             event_link = event.get('htmlLink', '')
 
             result = f"✅ Successfully created calendar event: {title}\n"
-            result += f"   Start: {start_dt.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
-            result += f"   End: {end_dt.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+            result += f"   When: {format_span(start_dt, end_dt, clock)}\n"
 
             if location:
                 result += f"   Location: {location}\n"
@@ -934,7 +985,7 @@ async def create_calendar_event_tool(
             return result.strip()
 
         except GoogleAPIError as e:
-            logger.error(f"❌ Google API error creating calendar event: status={e.status_code}, msg={e.message}")
+            _log_failure("Google API error creating calendar event", e)
 
             if e.is_auth_error:
                 logger.info(f"🔄 Attempting to refresh Google Calendar token...")
@@ -954,8 +1005,7 @@ async def create_calendar_event_tool(
                         event_link = event.get('htmlLink', '')
 
                         result = f"✅ Successfully created calendar event: {title}\n"
-                        result += f"   Start: {start_dt.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
-                        result += f"   End: {end_dt.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+                        result += f"   When: {format_span(start_dt, end_dt, clock)}\n"
 
                         if location:
                             result += f"   Location: {location}\n"
@@ -968,7 +1018,7 @@ async def create_calendar_event_tool(
 
                         return result.strip()
                     except Exception as retry_error:
-                        logger.error(f"❌ Error after token refresh: {retry_error}", exc_info=True)
+                        _log_failure("Error after token refresh", retry_error)
                         return "Error creating calendar event. Please try again."
                 else:
                     logger.error(f"❌ Token refresh failed")
@@ -978,13 +1028,13 @@ async def create_calendar_event_tool(
             elif e.is_permission_error:
                 return "Google Calendar write access is not available. Please reconnect your Google Calendar from settings with proper permissions."
             else:
-                return f"Error creating calendar event: {e.message}"
+                return f"Error creating calendar event (Google Calendar status {e.status_code}). Please try again."
         except (httpx.TimeoutException, httpx.ConnectError) as e:
-            logger.error(f"❌ Network error creating calendar event: {e}")
+            _log_failure("Network error creating calendar event", e)
             return "Unable to reach Google Calendar right now. Please try again in a moment."
 
     except Exception as e:
-        logger.error(f"❌ Unexpected error in create_calendar_event_tool: {e}", exc_info=True)
+        _log_failure("Unexpected error in create_calendar_event_tool", e)
         return "An unexpected error occurred while creating the calendar event. Please try again later."
 
 
@@ -1045,14 +1095,14 @@ async def delete_calendar_event_tool(
             return access_err
         if uid is None or integration is None or access_token is None:
             return "Google Calendar access token not found."
-
+        clock = clock_for_config(config, uid)
         # If event_id is provided, delete directly
         if event_id:
             try:
                 await delete_google_calendar_event(access_token, event_id)
                 return f"✅ Successfully deleted calendar event (ID: {event_id})"
             except GoogleAPIError as e:
-                logger.error(f"❌ Google API error deleting event by ID: status={e.status_code}, msg={e.message}")
+                _log_failure("Google API error deleting event by ID", e)
 
                 if e.is_auth_error:
                     logger.info(f"🔄 Attempting to refresh Google Calendar token...")
@@ -1062,19 +1112,19 @@ async def delete_calendar_event_tool(
                             await delete_google_calendar_event(new_token, event_id)
                             return f"✅ Successfully deleted calendar event (ID: {event_id})"
                         except Exception as retry_error:
-                            logger.error(f"❌ Error after token refresh deleting event: {retry_error}", exc_info=True)
+                            _log_failure("Error after token refresh deleting event", retry_error)
                             return "Error deleting calendar event. Please try again."
                     else:
                         return "Google Calendar authentication expired. Please reconnect your Google Calendar from settings."
                 elif e.is_permission_error:
                     return "Google Calendar write access is not available. Please reconnect your Google Calendar from settings with proper permissions."
                 else:
-                    return f"Error deleting calendar event: {e.message}"
+                    return f"Error deleting calendar event (Google Calendar status {e.status_code}). Please try again."
             except (httpx.TimeoutException, httpx.ConnectError) as e:
-                logger.error(f"❌ Network error deleting event by ID: {e}")
+                _log_failure("Network error deleting event by ID", e)
                 return "Unable to reach Google Calendar right now. Please try again in a moment."
             except Exception as e:
-                logger.error(f"❌ Unexpected error deleting event by ID: {e}", exc_info=True)
+                _log_failure("Unexpected error deleting event by ID", e)
                 return "Error deleting calendar event. Please try again."
 
         # Otherwise, search for events matching criteria
@@ -1105,11 +1155,12 @@ async def delete_calendar_event_tool(
         # If only start_date provided, set end_date to 1 day later
         if time_min and not time_max:
             time_max = time_min + timedelta(days=1)
-            logger.info(f"📅 Auto-set end_date to 1 day after start_date: {time_max.strftime('%Y-%m-%d %H:%M:%S %Z')}")
+            logger.info("Auto-set calendar end_date to one day after start_date")
 
         # Search for matching events
         try:
             events = await get_google_calendar_events(
+                uid=uid,
                 access_token=access_token,
                 time_min=time_min,
                 time_max=time_max,
@@ -1120,11 +1171,9 @@ async def delete_calendar_event_tool(
             if not events:
                 date_info = ""
                 if time_min and time_max:
-                    date_info = (
-                        f" between {time_min.strftime('%Y-%m-%d %H:%M')} and {time_max.strftime('%Y-%m-%d %H:%M')}"
-                    )
+                    date_info = f" between {format_instant(time_min, clock)} and {format_instant(time_max, clock)}"
                 elif time_min:
-                    date_info = f" on {time_min.strftime('%Y-%m-%d')}"
+                    date_info = f" on {format_date(time_min, clock)}"
 
                 title_info = f" matching '{event_title}'" if event_title else ""
                 return f"No calendar events found{title_info}{date_info}."
@@ -1137,11 +1186,9 @@ async def delete_calendar_event_tool(
             if not matching_events:
                 date_info = ""
                 if time_min and time_max:
-                    date_info = (
-                        f" between {time_min.strftime('%Y-%m-%d %H:%M')} and {time_max.strftime('%Y-%m-%d %H:%M')}"
-                    )
+                    date_info = f" between {format_instant(time_min, clock)} and {format_instant(time_max, clock)}"
                 elif time_min:
-                    date_info = f" on {time_min.strftime('%Y-%m-%d')}"
+                    date_info = f" on {format_date(time_min, clock)}"
                 return f"No calendar events found matching '{event_title}'{date_info}."
 
             logger.info(f"📅 Found {len(matching_events)} matching event(s) to delete")
@@ -1161,14 +1208,13 @@ async def delete_calendar_event_tool(
                     await delete_google_calendar_event(access_token, event_id_val)
                     mutation_result.succeeded.append(event)
                 except Exception as e:
-                    error_msg = str(e)
-                    logger.error(f"❌ Failed to delete {event_title_found}: {error_msg}")
-                    mutation_result.failed.append((event_title_found, error_msg))
+                    logger.error("Failed to delete calendar event: %s", sanitize_provider_error(e))
+                    mutation_result.failed.append((event_title_found, "could not delete this event"))
 
             return format_deleted_calendar_events(mutation_result)
 
         except GoogleAPIError as e:
-            logger.error(f"❌ Google API error searching events to delete: status={e.status_code}, msg={e.message}")
+            _log_failure("Google API error searching events to delete", e)
 
             if e.is_auth_error:
                 logger.info(f"🔄 Attempting to refresh Google Calendar token...")
@@ -1176,6 +1222,7 @@ async def delete_calendar_event_tool(
                 if new_token:
                     try:
                         events = await get_google_calendar_events(
+                            uid=uid,
                             access_token=new_token,
                             time_min=time_min,
                             time_max=time_max,
@@ -1185,9 +1232,11 @@ async def delete_calendar_event_tool(
 
                         date_info_retry = ""
                         if time_min and time_max:
-                            date_info_retry = f" between {time_min.strftime('%Y-%m-%d %H:%M')} and {time_max.strftime('%Y-%m-%d %H:%M')}"
+                            date_info_retry = (
+                                f" between {format_instant(time_min, clock)} and {format_instant(time_max, clock)}"
+                            )
                         elif time_min:
-                            date_info_retry = f" on {time_min.strftime('%Y-%m-%d')}"
+                            date_info_retry = f" on {format_date(time_min, clock)}"
 
                         if not events:
                             return f"No calendar events found matching '{event_title}'{date_info_retry}."
@@ -1208,11 +1257,15 @@ async def delete_calendar_event_tool(
                                     await delete_google_calendar_event(new_token, event_id_val)
                                     mutation_result.succeeded.append(event)
                                 except Exception as delete_error:
-                                    mutation_result.failed.append((event_title_found, str(delete_error)))
+                                    logger.error(
+                                        "Failed to delete calendar event after token refresh: %s",
+                                        sanitize_provider_error(delete_error),
+                                    )
+                                    mutation_result.failed.append((event_title_found, "could not delete this event"))
 
                         return format_deleted_calendar_events(mutation_result)
                     except Exception as retry_error:
-                        logger.error(f"❌ Error after token refresh deleting events: {retry_error}", exc_info=True)
+                        _log_failure("Error after token refresh deleting events", retry_error)
                         return "Error deleting calendar events. Please try again."
                 else:
                     return (
@@ -1221,16 +1274,18 @@ async def delete_calendar_event_tool(
             elif e.is_permission_error:
                 return "Google Calendar write access is not available. Please reconnect your Google Calendar from settings with proper permissions."
             else:
-                return f"Error searching for calendar events: {e.message}"
+                return (
+                    f"Error searching for calendar events (Google Calendar status {e.status_code}). Please try again."
+                )
         except (httpx.TimeoutException, httpx.ConnectError) as e:
-            logger.error(f"❌ Network error searching events to delete: {e}")
+            _log_failure("Network error searching events to delete", e)
             return "Unable to reach Google Calendar right now. Please try again in a moment."
         except Exception as e:
-            logger.error(f"❌ Unexpected error searching events to delete: {e}", exc_info=True)
+            _log_failure("Unexpected error searching events to delete", e)
             return "An unexpected error occurred while searching for calendar events to delete. Please try again later."
 
     except Exception as e:
-        logger.error(f"❌ Unexpected error in delete_calendar_event_tool: {e}", exc_info=True)
+        _log_failure("Unexpected error in delete_calendar_event_tool", e)
         return "An unexpected error occurred while deleting calendar events. Please try again later."
 
 
@@ -1304,7 +1359,6 @@ async def update_calendar_event_tool(
             return access_err
         if uid is None or integration is None or access_token is None:
             return "Google Calendar access token not found."
-
         # Find the event if event_id not provided
         target_event_id = event_id
         if not target_event_id:
@@ -1329,6 +1383,7 @@ async def update_calendar_event_tool(
             # Search for matching events
             try:
                 events = await get_google_calendar_events(
+                    uid=uid,
                     access_token=access_token,
                     time_min=time_min,
                     time_max=time_max,
@@ -1354,15 +1409,14 @@ async def update_calendar_event_tool(
 
                 logger.info(f"📅 Found event ID: {target_event_id}")
             except Exception as e:
-                error_msg = str(e)
-                logger.error(f"❌ Error searching for event: {error_msg}")
-                return f"Error searching for calendar event: {error_msg}"
+                logger.error("Error searching for calendar event: %s", sanitize_provider_error(e))
+                return "Error searching for calendar event. Please try again."
 
         # Get current event to preserve existing data
         try:
             current_event = await get_google_calendar_event(access_token, target_event_id)
         except GoogleAPIError as e:
-            logger.error(f"❌ Google API error getting event: status={e.status_code}, msg={e.message}")
+            _log_failure("Google API error getting event", e)
 
             if e.is_auth_error:
                 logger.info(f"🔄 Attempting to refresh Google Calendar token...")
@@ -1372,7 +1426,7 @@ async def update_calendar_event_tool(
                         current_event = await get_google_calendar_event(new_token, target_event_id)
                         access_token = new_token
                     except Exception as retry_error:
-                        logger.error(f"❌ Error after token refresh getting event: {retry_error}", exc_info=True)
+                        _log_failure("Error after token refresh getting event", retry_error)
                         return "Error getting calendar event. Please try again."
                 else:
                     return (
@@ -1381,12 +1435,12 @@ async def update_calendar_event_tool(
             elif e.is_permission_error:
                 return "Google Calendar access denied. Please reconnect your Google Calendar from settings with proper permissions."
             else:
-                return f"Error getting calendar event: {e.message}"
+                return f"Error getting calendar event (Google Calendar status {e.status_code}). Please try again."
         except (httpx.TimeoutException, httpx.ConnectError) as e:
-            logger.error(f"❌ Network error getting event: {e}")
+            _log_failure("Network error getting event", e)
             return "Unable to reach Google Calendar right now. Please try again in a moment."
         except Exception as e:
-            logger.error(f"❌ Unexpected error getting event: {e}", exc_info=True)
+            _log_failure("Unexpected error getting event", e)
             return "Error getting calendar event. Please try again."
 
         # Prepare update fields
@@ -1476,7 +1530,7 @@ async def update_calendar_event_tool(
             return result.strip()
 
         except GoogleAPIError as e:
-            logger.error(f"❌ Google API error updating calendar event: status={e.status_code}, msg={e.message}")
+            _log_failure("Google API error updating calendar event", e)
 
             if e.is_auth_error:
                 logger.info(f"🔄 Attempting to refresh Google Calendar token...")
@@ -1497,7 +1551,7 @@ async def update_calendar_event_tool(
                             result += f"   Attendees: {', '.join(update_attendees)}\n"
                         return result.strip()
                     except Exception as retry_error:
-                        logger.error(f"❌ Error after token refresh updating event: {retry_error}", exc_info=True)
+                        _log_failure("Error after token refresh updating event", retry_error)
                         return "Error updating calendar event. Please try again."
                 else:
                     return (
@@ -1506,11 +1560,11 @@ async def update_calendar_event_tool(
             elif e.is_permission_error:
                 return "Google Calendar write access is not available. Please reconnect your Google Calendar from settings with proper permissions."
             else:
-                return f"Error updating calendar event: {e.message}"
+                return f"Error updating calendar event (Google Calendar status {e.status_code}). Please try again."
         except (httpx.TimeoutException, httpx.ConnectError) as e:
-            logger.error(f"❌ Network error updating calendar event: {e}")
+            _log_failure("Network error updating calendar event", e)
             return "Unable to reach Google Calendar right now. Please try again in a moment."
 
     except Exception as e:
-        logger.error(f"❌ Unexpected error in update_calendar_event_tool: {e}", exc_info=True)
+        _log_failure("Unexpected error in update_calendar_event_tool", e)
         return "An unexpected error occurred while updating the calendar event. Please try again later."

@@ -6,7 +6,6 @@ import android.content.Context
 import android.util.Log
 import org.json.JSONObject
 import java.io.File
-import java.util.Locale
 
 /**
  * Batch (offline) capture sink. When the user enables "batch mode", incoming BLE
@@ -37,16 +36,6 @@ class OmiBatchAudioWriter(context: Context) : BaseBatchAudioWriter(context, TAG,
         private const val MAX_FILE_SECONDS = 900L // 15 min per file
         private const val GAP_MS = 30_000L // close current file after this silence gap
     }
-
-    private data class Config(
-        val deviceId: String,
-        val codec: String,
-        val sampleRate: Int,
-        val serviceUuid: String,
-        val characteristicUuid: String,
-        val deviceType: String,
-        val dir: String,
-    )
 
     private var lastFrameMs: Long = 0
 
@@ -130,7 +119,8 @@ class OmiBatchAudioWriter(context: Context) : BaseBatchAudioWriter(context, TAG,
                 // recordings apart from offline-sync WAL flushes, which share this directory
                 // and the same audio_*.bin naming. The backend ignores this segment; keep it
                 // in sync with Dart's `batchRecordingDevice`.
-                val name = "audio_omibatch_${config.codec}_${config.sampleRate}_1_fs${frameSize}_${startSec}.bin$PART_SUFFIX"
+                val marker = if (boolPref("onDeviceOverflowActive", false)) "omibatchoverflow" else "omibatch"
+                val name = "audio_${marker}_${config.codec}_${config.sampleRate}_1_fs${frameSize}_${startSec}.bin$PART_SUFFIX"
                 if (!openLocked(config.dir, name, startSec, now)) return // storage full or open failed — drop this packet
             }
 
@@ -177,36 +167,20 @@ class OmiBatchAudioWriter(context: Context) : BaseBatchAudioWriter(context, TAG,
             }
         }
 
-    private fun matches(config: Config, serviceUuid: String, characteristicUuid: String): Boolean =
+    private fun matches(config: BatchAudioConfig, serviceUuid: String, characteristicUuid: String): Boolean =
         config.serviceUuid.equals(serviceUuid, ignoreCase = true) &&
             config.characteristicUuid.equals(characteristicUuid, ignoreCase = true)
 
     // ── Config ──
 
-    private fun loadConfig(): Config? {
-        if (!boolPref("batchModeEnabled", false)) return null
+    private val configCache = BatchAudioConfigCache()
+
+    private fun loadConfig(): BatchAudioConfig? {
+        if (!boolPref("batchModeEnabled", false) && !boolPref("onDeviceOverflowActive", false)) return null
         val dir = stringPref("batchAudioDir")
         if (dir.isEmpty()) return null
         val raw = stringPref("nativeBleStreamConfig")
         if (raw.isEmpty()) return null
-        return try {
-            val json = JSONObject(raw)
-            val deviceId = json.optString("deviceId")
-            val serviceUuid = json.optString("serviceUuid").lowercase(Locale.US)
-            val characteristicUuid = json.optString("characteristicUuid").lowercase(Locale.US)
-            if (deviceId.isEmpty() || serviceUuid.isEmpty() || characteristicUuid.isEmpty()) return null
-            Config(
-                deviceId = deviceId,
-                codec = json.optString("codec", "opus"),
-                sampleRate = json.optInt("sampleRate", 16000),
-                serviceUuid = serviceUuid,
-                characteristicUuid = characteristicUuid,
-                deviceType = json.optString("deviceType", "omi"),
-                dir = dir,
-            )
-        } catch (e: Exception) {
-            Log.w(TAG, "invalid batch config: ${e.message}")
-            null
-        }
+        return configCache.load(dir, raw)
     }
 }

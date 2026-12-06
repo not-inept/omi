@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:connectivity_plus_platform_interface/connectivity_plus_platform_interface.dart';
+import 'package:crypto/crypto.dart';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -16,6 +19,7 @@ import 'package:omi/services/devices.dart';
 import 'package:omi/services/devices/discovery/device_locator.dart';
 import 'package:omi/services/devices/transports/device_transport.dart';
 import 'package:omi/services/services.dart';
+import 'package:omi/services/experiments/pendant_absence.dart';
 import 'package:omi/utils/logger.dart';
 
 // A native link that is up while Dart shows "Disconnected" until the app is
@@ -36,11 +40,24 @@ class _TestConnectivityPlatform extends ConnectivityPlatform {
   Stream<List<ConnectivityResult>> get onConnectivityChanged => const Stream.empty();
 }
 
+class _NormalizedDeviceProvider extends DeviceProvider {
+  _NormalizedDeviceProvider(this.type);
+
+  final DeviceType type;
+
+  @override
+  Future<void> getDeviceInfo({bool forceRefresh = false}) async {
+    pairedDevice = connectedDevice?.copyWith(type: type);
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   final channels = <String>{};
   var linkUp = false;
+  var adapterState = 'on';
+  var failNativeOnce = false;
   var nativeReplaysReady = false;
   var manageCalls = 0;
   var unmanageCalls = 0;
@@ -74,13 +91,22 @@ void main() {
 
   setUp(() {
     linkUp = false;
+    adapterState = 'on';
+    failNativeOnce = false;
+    SharedPreferencesUtil().saveStringList('manualBleDisconnects', []);
     nativeReplaysReady = false;
     unmanageFails = false;
     manageCalls = 0;
     unmanageCalls = 0;
-    handle('getBluetoothState', (_) => 'on');
+    handle('getBluetoothState', (_) => adapterState);
+    handle('configureSavedReconnect', (_) => null);
     handle('manageDevice', (args) {
       manageCalls++;
+      if (failNativeOnce) {
+        failNativeOnce = false;
+        scheduleMicrotask(() => BleBridge.instance.onPeripheralDisconnected(_deviceId, 'connection_failed'));
+        return null;
+      }
       // Native answers manageDevice for an already-connected peripheral by
       // replaying device-ready (iOS replayReady, Android adoptConnectedDevice).
       if (nativeReplaysReady && args.first == _deviceId) {
@@ -136,6 +162,146 @@ void main() {
     });
   });
 
+  for (final isGlass in [false, true]) {
+    test('only the normalized pendant link affects absence state (glass=$isGlass)', () async {
+      final store = await SharedPreferences.getInstance();
+      fakeAsync((async) {
+        final prefs = SharedPreferencesUtil();
+        final uid = 'survey-link-owner-$isGlass';
+        final digest = sha256.convert(utf8.encode('pendant-absence:$uid'));
+        final absenceKey = 'pendant_absence_started_at:$digest';
+        final lastConnectionKey = 'pendant_last_connected_at:$digest';
+        prefs.uid = uid;
+        addTearDown(() => prefs.uid = '');
+        final baseTime = DateTime.now();
+        final initialGapTime = baseTime.subtract(const Duration(days: 5));
+        final initialGap = PendantAbsence(now: () => initialGapTime);
+        initialGap.observeAbsence(uid);
+        pairPendant();
+        final provider = _NormalizedDeviceProvider(isGlass ? DeviceType.openglass : DeviceType.omi);
+        try {
+          provider.initiateConnection('HomePageWrapper', boundDeviceOnly: true);
+          async.elapse(const Duration(seconds: 61));
+          linkUp = true;
+          BleBridge.instance.onDeviceReady(_deviceId, _services);
+          async.elapse(const Duration(seconds: 5));
+
+          expect(provider.isConnected, isTrue);
+          expect(provider.pairedDevice?.type, isGlass ? DeviceType.openglass : DeviceType.omi);
+          final pendant = prefs.btDevice.copyWith(type: DeviceType.omi);
+          final readback = PendantAbsence(now: () => baseTime.add(const Duration(minutes: 5)));
+          expect(readback.eligibleDays(uid, paired: pendant, connected: false), isGlass ? 5 : null);
+
+          // Glass keeps the pre-existing absence and never stamps a connection.
+          final seed = initialGapTime.millisecondsSinceEpoch;
+          expect(store.getInt(absenceKey), isGlass ? seed : null);
+          expect(store.getInt(lastConnectionKey), isGlass ? isNull : greaterThan(seed));
+        } finally {
+          provider.dispose();
+          async.flushTimers();
+        }
+      });
+    });
+  }
+
+  test('out of range launch retries the same owner and reconnects without relaunch', () {
+    fakeAsync((async) {
+      pairPendant();
+      final provider = DeviceProvider();
+      provider.initiateConnection('HomePageWrapper', boundDeviceOnly: true);
+      async.elapse(const Duration(seconds: 61));
+      final owner = ServiceManager.instance().device.connectionFor(_deviceId);
+      expect(manageCalls, 1);
+      async.elapse(const Duration(seconds: 5));
+      expect(manageCalls, 2);
+      expect(ServiceManager.instance().device.connectionFor(_deviceId), same(owner));
+      expect(unmanageCalls, 0);
+      linkUp = true;
+      BleBridge.instance.onDeviceReady(_deviceId, _services);
+      async.elapse(const Duration(seconds: 5));
+      expect(provider.isConnected, isTrue);
+      async.elapse(const Duration(minutes: 10));
+      expect(manageCalls, 2, reason: 'a connected link has no retry timer');
+      provider.dispose();
+      async.flushMicrotasks();
+    });
+  });
+
+  test('adapter unknown at launch recovers on adapter_on without losing its owner', () {
+    fakeAsync((async) {
+      pairPendant();
+      adapterState = 'unknown';
+      final provider = DeviceProvider();
+      provider.initiateConnection('HomePageWrapper', boundDeviceOnly: true);
+      async.flushMicrotasks();
+      final owner = ServiceManager.instance().device.connectionFor(_deviceId);
+      expect(owner, isNotNull);
+      expect(manageCalls, 0);
+      expect(unmanageCalls, 0);
+      adapterState = 'on';
+      linkUp = true;
+      nativeReplaysReady = true;
+      BleBridge.instance.onBluetoothStateChanged('on');
+      async.elapse(const Duration(seconds: 5));
+      expect(ServiceManager.instance().device.connectionFor(_deviceId), same(owner));
+      expect(manageCalls, 1);
+      expect(provider.isConnected, isTrue);
+      provider.dispose();
+      async.flushMicrotasks();
+    });
+  });
+
+  test('native fail-to-connect at launch recovers on resume using the retained transport', () {
+    fakeAsync((async) {
+      pairPendant();
+      failNativeOnce = true;
+      final provider = DeviceProvider();
+      provider.initiateConnection('HomePageWrapper', boundDeviceOnly: true);
+      async.flushMicrotasks();
+      final owner = ServiceManager.instance().device.connectionFor(_deviceId);
+      expect(owner, isNotNull);
+      expect(unmanageCalls, 0);
+      nativeReplaysReady = true;
+      linkUp = true;
+      TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      async.elapse(const Duration(seconds: 3));
+      expect(manageCalls, 2);
+      expect(ServiceManager.instance().device.connectionFor(_deviceId), same(owner));
+      expect(provider.isConnected, isTrue);
+      provider.dispose();
+      async.flushMicrotasks();
+    });
+  });
+
+  for (final forget in [false, true]) {
+    test('${forget ? 'forget' : 'manual disconnect'} cancels retries and fences late ready', () {
+      fakeAsync((async) {
+        pairPendant();
+        final provider = DeviceProvider();
+        provider.initiateConnection('HomePageWrapper', boundDeviceOnly: true);
+        async.flushMicrotasks();
+        final service = ServiceManager.instance().device;
+        if (forget) {
+          service.forgetDevice(_deviceId);
+        } else {
+          service.disconnectDevice(_deviceId, userInitiated: true);
+        }
+        async.flushMicrotasks();
+        expect(unmanageCalls, 1);
+        BleBridge.instance.onDeviceReady(_deviceId, _services);
+        BleBridge.instance.onBluetoothStateChanged('on');
+        service.reconnectSavedDevice('resume');
+        async.elapse(const Duration(minutes: 15));
+        expect(manageCalls, 1);
+        expect(provider.isConnected, isFalse);
+        expect(service.canAutoReconnectDevice(_deviceId), isFalse);
+        provider.dispose();
+        async.flushMicrotasks();
+      });
+    });
+  }
+
   test('a retired registration cannot silence the transport that replaced it', () {
     final readyFor = <String>[];
     final releaseOld = BleBridge.instance.registerPeripheral(
@@ -168,7 +334,7 @@ void main() {
       final transportStates = <DeviceTransportState>[];
       timedOut.transport.connectionStateStream.listen(transportStates.add);
 
-      service.disconnectDevice(_deviceId);
+      service.disconnectDevice(_deviceId, userInitiated: true);
       async.elapse(const Duration(seconds: 1));
 
       expect(unmanageCalls, 1, reason: 'native was still connecting; an explicit disconnect must stop it');
@@ -192,7 +358,7 @@ void main() {
     var transportClosed = false;
     connection!.transport.connectionStateStream.listen((_) {}, onDone: () => transportClosed = true);
 
-    await service.disconnectDevice(_deviceId);
+    await service.disconnectDevice(_deviceId, userInitiated: true);
     await pumpEventQueue();
 
     expect(transportClosed, isTrue, reason: 'an undisposed transport stays registered for native events');

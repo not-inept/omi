@@ -1,8 +1,9 @@
+from models.storefront import ChatAtCap
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Optional, List
+from typing import Optional, List, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_serializer
 
 from config.plan_catalog import PlanType
 
@@ -103,6 +104,8 @@ class ChatQuotaUnit(str, Enum):
 
 
 class ChatUsageQuota(BaseModel):
+    chat_at_cap: ChatAtCap | None = None
+    uses_shared_budget: bool = False
     plan: str  # display name: "Free", "Plus", "Architect"
     plan_type: str  # internal id: "basic" | "unlimited" | "architect"
     unit: ChatQuotaUnit
@@ -117,6 +120,15 @@ class ChatUsageQuota(BaseModel):
     # returns without raising for these plans).
     is_overage_plan: bool = False
 
+    @model_serializer(mode='wrap')
+    def _omit_inactive_shared_budget(self, handler):
+        data = handler(self)
+        if self.chat_at_cap is None:
+            data.pop('chat_at_cap', None)
+        if not self.uses_shared_budget:
+            data.pop('uses_shared_budget', None)
+        return data
+
 
 class Subscription(BaseModel):
     # Catalog identity; the route remaps labels before serializing for legacy clients.
@@ -128,6 +140,9 @@ class Subscription(BaseModel):
     # have None until their first post-deploy webhook fires (renewal/cancel/etc.)
     # and are treated as pre-cutoff (grandfathered) until then.
     current_period_start: Optional[int] = None
+    # Provider-confirmed trial interval (Unix seconds); display metadata only.
+    trial_start: Optional[int] = None
+    trial_end: Optional[int] = None
     stripe_subscription_id: Optional[str] = None
     current_price_id: Optional[str] = None
     features: List[str] = []
@@ -135,6 +150,22 @@ class Subscription(BaseModel):
     limits: PlanLimits = PlanLimits()
     deprecated: bool = False
     deprecation_message: Optional[str] = None
+    # Billing provider when it is not Stripe ('play'); omitted for Stripe and every legacy row.
+    provider: Optional[Literal['play']] = None
+    # True for a prepaid no-card plan that ends on its own (nothing to renew or resubscribe); omitted otherwise.
+    prepaid: Optional[bool] = None
+
+    @model_serializer(mode='wrap')
+    def serialize_optional_provider(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and data.get('provider') is None:
+            data.pop('provider', None)
+        if isinstance(data, dict) and data.get('prepaid') is None:
+            data.pop('prepaid', None)
+        for key in ('trial_start', 'trial_end'):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
 
 class PricingOption(BaseModel):
@@ -185,12 +216,113 @@ class TranscriptionAllowanceSnapshot(BaseModel):
 
     ``mode``: ``managed`` (Omi-billed socket), ``on_device`` (the plan's managed
     minutes are spent; the local engine is free on every plan), ``blocked``
-    (desktop trial paywall). ``remaining_seconds`` is null when unlimited.
+    (no transcription access). ``remaining_seconds`` is null when unlimited.
     """
 
     mode: str
     remaining_seconds: Optional[int] = None
     reason: str = ''
+
+
+class HeldAudioRecording(BaseModel):
+    """One recording the server is keeping until reset or upgrade. No audio bytes."""
+
+    id: str
+    started_at: int
+    seconds: int
+
+
+class HeldAudioSummary(BaseModel):
+    """Additive held-audio totals. Absent until funded-STT dispatch enforcement is holding audio.
+
+    ``count`` is the exact number of holds, including ones past the newest page.
+    ``recordings`` is that page, newest first.
+    """
+
+    seconds: int
+    reset_at: int
+    retain_live: bool
+    state: Literal['paused', 'recovering'] = 'paused'
+    count: int = 0
+    recordings: List[HeldAudioRecording] = []
+
+
+class ProcessingBacklog(BaseModel):
+    state: Literal['capped', 'waiting_choice', 'processing', 'none']
+    budget_exhausted: bool = False
+    held_audio_count: int = 0
+    held_audio_seconds: int = 0
+    deferred_conversations: int = 0
+    deferred_seconds: int = 0
+    estimated_units: float = 0
+    estimated_hours: float = 0
+    estimated_percent: float = 0
+    remaining_units: Optional[float] = None
+    exceeds_remaining: bool = False
+
+
+class FreeMinutesWarning(BaseModel):
+    """Home may tell this free owner how much of the month's transcription allowance is used.
+
+    Present only for a mobile reader on the free plan with no billing relationship of any kind,
+    from half of the allowance up to the limit. ``used_seconds`` and ``limit_seconds`` are the
+    figures transcription admission counts. ``period_end`` (unix seconds, start of the next UTC
+    month) belongs to the same usage read; ``as_of`` is the server clock at that read, so a client
+    can time the reset without trusting its own clock. Built by ``utils.free_minutes_warning``.
+    """
+
+    used_seconds: int
+    limit_seconds: int
+    period_end: int
+    as_of: int
+
+
+class PaymentIssueMonthlySwitch(BaseModel):
+    """The plan's catalog monthly price, charged today by POST /v1/payments/payment-issue/monthly-switch.
+
+    Amounts are minor units of ``currency``. ``yearly_amount`` is the unpaid yearly charge the switch voids.
+    """
+
+    price_id: str
+    amount: int
+    currency: str
+    yearly_amount: int
+
+
+class PaymentIssue(BaseModel):
+    """A paid plan whose renewal charge failed and can still be paid.
+
+    Set only while the stored Stripe subscription is past_due or unpaid with an
+    open invoice. The fix is a Stripe-hosted page the client opens through
+    POST /v1/payments/customer-portal; this response carries no payment URL.
+    """
+
+    status: Literal['past_due', 'unpaid']
+    plan: PlanType
+    # A declined yearly renewal may move to the same plan's monthly price instead
+    # (utils/monthly_switch.py). Omitted when not offered; older clients ignore it.
+    monthly_switch: Optional[PaymentIssueMonthlySwitch] = None
+
+    @model_serializer(mode='wrap')
+    def serialize_optional_monthly_switch(self, handler):
+        data = handler(self)
+        if data.get('monthly_switch') is None:
+            data.pop('monthly_switch', None)
+        return data
+
+
+class PlayBasePlan(BaseModel):
+    id: str
+    interval: Literal['month', 'year']
+
+
+class PlayBillingConfig(BaseModel):
+    """What an Android client needs to sell Omi Pro through Google Play Billing."""
+
+    product_id: str
+    base_plans: List[PlayBasePlan]
+    trial_offer_id: str
+    obfuscated_account_id: str
 
 
 class UserSubscriptionResponse(BaseModel):
@@ -203,6 +335,10 @@ class UserSubscriptionResponse(BaseModel):
     insights_gained_limit: int
     available_plans: List[SubscriptionPlan] = []
     show_subscription_ui: bool = True
+    # True only for a reader who can still get an introductory free trial on checkout: on the free
+    # plan with no Stripe customer yet. A former subscriber is False; clients must not promise a
+    # trial they will not get (the checkout refuses a trial request for such a reader).
+    trial_eligible: bool = False
     # Chat quota usage — derived from llm_usage collection
     chat_quota_used: float = 0.0
     chat_quota_unit: Optional[ChatQuotaUnit] = None
@@ -220,6 +356,41 @@ class UserSubscriptionResponse(BaseModel):
     # Resolved once per request by `resolve_transcription_allowance`; the same
     # answer the listen socket enforces. Null only on servers that predate it.
     transcription_allowance: Optional[TranscriptionAllowanceSnapshot] = None
+    # Present only while STT cap dispatch enforcement is on and audio is held
+    # or live capture must be retained. Omitted entirely when unset, not null.
+    # Older clients ignore the field.
+    held_audio: Optional[HeldAudioSummary] = None
+    processing_backlog: Optional[ProcessingBacklog] = None
+    # Server catalog capability, independent of BYOK and usage-budget availability.
+    cloud_screen_vectors: Optional[bool] = None
+    # A failed renewal the user can still pay. Omitted when there is none; older clients ignore it.
+    payment_issue: Optional[PaymentIssue] = None
+    # Set only when this Android build must buy through Google Play; omitted otherwise.
+    play_billing: Optional[PlayBillingConfig] = None
+    # True when this user may redeem a prepaid code with no card; omitted otherwise.
+    prepaid_code_redeem: Optional[bool] = None
+    # Set only while Home may warn a free owner about used minutes; omitted otherwise. Older
+    # clients ignore it, and a client must show no warning without it.
+    free_minutes_warning: Optional[FreeMinutesWarning] = None
+
+    @model_serializer(mode='wrap')
+    def serialize_optional_held_audio(self, handler):
+        data = handler(self)
+        if data.get('prepaid_code_redeem') is None:
+            data.pop('prepaid_code_redeem', None)
+        if data.get('play_billing') is None:
+            data.pop('play_billing', None)
+        if data.get('cloud_screen_vectors') is None:
+            data.pop('cloud_screen_vectors', None)
+        if data.get('held_audio') is None:
+            data.pop('held_audio', None)
+        if data.get('processing_backlog') is None:
+            data.pop('processing_backlog', None)
+        if data.get('payment_issue') is None:
+            data.pop('payment_issue', None)
+        if data.get('free_minutes_warning') is None:
+            data.pop('free_minutes_warning', None)
+        return data
 
 
 class AvailableLanguage(BaseModel):

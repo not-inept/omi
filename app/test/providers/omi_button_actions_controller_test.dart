@@ -1,4 +1,6 @@
+import 'package:omi/models/voice_question_result.dart';
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -15,6 +17,7 @@ import 'package:omi/services/capture/capture_external_actions.dart';
 import 'package:omi/models/custom_stt_config.dart';
 import 'package:omi/services/services.dart';
 import 'package:omi/services/sockets/transcription_service.dart';
+import 'package:omi/utils/debug_log_manager.dart';
 import 'package:omi/utils/platform/platform_manager.dart';
 
 class _TestEnvFields implements EnvFields {
@@ -56,6 +59,7 @@ class _NoSocketCaptureProvider extends CaptureProvider {
     String? clientConversationId,
     CustomSttConfig? customSttConfig,
     Geolocation? geolocation,
+    bool localPreview = false,
   }) async {
     // Tests must never open a real transcription socket: connecting would hit
     // buildHeaders → AuthService.isSignedIn → FirebaseAuth, none of which are
@@ -68,7 +72,7 @@ class _RecordingCaptureExternalActions extends NoopCaptureExternalActions {
   int sendCount = 0;
 
   @override
-  Future<void> sendVoiceMessageStreamToServer(
+  Future<VoiceQuestionResult> sendVoiceMessageStreamToServer(
     List<List<int>> data, {
     required void Function() onFirstChunkRecived,
     required Future<void> Function() onNoSpeech,
@@ -76,6 +80,7 @@ class _RecordingCaptureExternalActions extends NoopCaptureExternalActions {
     required bool playResponseAudio,
   }) async {
     sendCount++;
+    return const VoiceQuestionResult.answered("Test answer");
   }
 }
 
@@ -114,9 +119,52 @@ void main() {
     await PlatformManager.initializeServices();
   });
 
+  test('a pendant press and its question reach the shared debug log', () async {
+    // A user's shared log showed transcription but no trace of the button, because
+    // presses were only ever logged at debug level, which never reaches the file.
+    await DebugLogManager.setEnabled(true);
+    addTearDown(() => DebugLogManager.setEnabled(false));
+    await DebugLogManager.clear();
+    final actions = _RecordingCaptureExternalActions();
+    final provider = _NoSocketCaptureProvider(
+      externalActions: actions,
+      audioCodecLoader: (_) async => BleAudioCodec.opus,
+      speakerHaptic: (_, __) async => true,
+    );
+    provider.updateRecordingDevice(_device(DeviceType.omi));
+
+    provider.handleButtonEventForTesting('test-id', 1);
+    provider.addVoiceCommandBytesForTesting(<int>[1, 2, 3]);
+    provider.handleButtonEventForTesting('test-id', 1);
+
+    final expected = [
+      {'type': 'pendant_button_event', 'state': 1},
+      {'type': 'pendant_voice_question', 'phase': 'started'},
+      {'type': 'pendant_button_event', 'state': 1},
+      {'type': 'pendant_voice_question', 'phase': 'submitted', 'frames': 1, 'auto_submitted': false},
+    ];
+    var events = <Map<String, dynamic>>[];
+    for (var attempt = 0; attempt < 100 && events.length < expected.length; attempt++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final files = await DebugLogManager.listLogFiles();
+      final lines = files.isEmpty ? <String>[] : await files.first.readAsLines();
+      events = [
+        for (final line in lines)
+          if ((jsonDecode(line) as Map<String, dynamic>)['type'] case final String type
+              when type.startsWith('pendant_'))
+            jsonDecode(line) as Map<String, dynamic>,
+      ];
+    }
+    expect([
+      for (final e in events)
+        Map.fromEntries(e.entries.where((entry) => entry.key != 'timestamp' && entry.key != 'level')),
+    ], expected);
+    expect(actions.sendCount, 1);
+    provider.dispose();
+  });
+
   test('disabled Omi actions still deliver tutorial button events', () {
     final onboarding = DeviceOnboardingProvider()..startOnboarding();
-    onboarding.advanceStep();
     final provider = _NoSocketCaptureProvider(speakerHaptic: (_, __) async => true);
     provider.deviceOnboardingProvider = onboarding;
     provider.updateRecordingDevice(_device(DeviceType.omi));
@@ -141,7 +189,6 @@ void main() {
 
   test('a tutorial question sent by the 15 s timeout moves the tutorial on (#20786)', () async {
     final onboarding = DeviceOnboardingProvider()..startOnboarding();
-    onboarding.advanceStep();
     final actions = _RecordingCaptureExternalActions();
     final provider = _NoSocketCaptureProvider(
       externalActions: actions,
@@ -320,7 +367,6 @@ void main() {
       speakerHaptic: (_, __) async => true,
     );
     final onboarding = DeviceOnboardingProvider()..startOnboarding();
-    onboarding.advanceStep(); // Step 1: single press
     provider.deviceOnboardingProvider = onboarding;
     provider.updateRecordingDevice(_device(DeviceType.omi));
     SharedPreferencesUtil().omiButtonActionsEnabled = false;
@@ -351,7 +397,6 @@ void main() {
       speakerHaptic: (_, __) async => true,
     );
     final onboarding = DeviceOnboardingProvider()..startOnboarding();
-    onboarding.advanceStep();
     provider.deviceOnboardingProvider = onboarding;
     provider.updateRecordingDevice(_device(DeviceType.omi));
     SharedPreferencesUtil().omiButtonActionsEnabled = false;
@@ -398,7 +443,6 @@ void main() {
 
   test('cancelTutorialOwnedVoiceSession cancels a tutorial-owned session', () {
     final onboarding = DeviceOnboardingProvider()..startOnboarding();
-    onboarding.advanceStep();
     final provider = _NoSocketCaptureProvider(speakerHaptic: (_, __) async => true);
     provider.deviceOnboardingProvider = onboarding;
     provider.updateRecordingDevice(_device(DeviceType.omi));

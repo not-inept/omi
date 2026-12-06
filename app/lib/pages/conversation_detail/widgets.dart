@@ -1,5 +1,8 @@
+import 'package:omi/services/experiments/experimental_design.dart';
 import 'package:omi/utils/platform/platform_manager.dart';
 import 'package:flutter/material.dart';
+
+import 'package:clock/clock.dart';
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:provider/provider.dart';
@@ -11,14 +14,25 @@ import 'package:omi/l10n/app_localizations.dart';
 import 'package:omi/utils/l10n_extensions.dart';
 import 'package:omi/pages/apps/app_detail/app_detail.dart';
 import 'package:omi/pages/conversation_detail/conversation_detail_provider.dart';
+import 'package:omi/pages/held_audio/held_audio_cards.dart';
+import 'package:omi/pages/held_audio/held_audio_views.dart';
+import 'package:omi/providers/usage_provider.dart';
+import 'package:omi/widgets/freemium_switch_dialog.dart';
+import 'package:omi/pages/conversations/home_rows.dart';
 import 'package:omi/pages/conversation_detail/conversation_summary_selection.dart';
 import 'package:omi/pages/conversation_detail/widgets/conversation_markdown_widget.dart';
+import 'package:omi/pages/conversation_detail/widgets/note_sections_sliver.dart';
 import 'package:omi/pages/conversation_detail/widgets/summarized_apps_sheet.dart';
+import 'package:omi/pages/conversation_detail/widgets/summary_generation.dart';
+import 'package:omi/services/experiments/summary_generation_gate.dart';
 import 'package:omi/ui/ui.dart';
 import 'package:omi/utils/other/temp.dart';
 import 'package:omi/widgets/extensions/string.dart';
 import 'package:omi/widgets/omi_map_preview.dart';
 import 'maps_util.dart';
+import 'package:omi/providers/transcription_pending_conversations.dart';
+import 'package:omi/pages/held_audio/allowance_block_observation.dart';
+import 'package:omi/utils/analytics/registry/events.g.dart';
 
 /// The detail page's length label: the same rule and format as the conversation list row
 /// ([ServerConversation.getDurationInSeconds], [OmiDuration.compact]), so both always agree.
@@ -31,7 +45,8 @@ String conversationDurationLabel(ServerConversation conversation, [AppLocalizati
 
 /// The conversation title, edited in place.
 ///
-/// Up to three lines at the page's title size, with a Done key; an empty title shows the "Untitled
+/// Up to three lines at the page's title size, with a Done key; a longer title ends in an ellipsis
+/// until it is edited (a text field would cut it off mid-line); an empty title shows the "Untitled
 /// Conversation" placeholder. The edit is saved when editing ends — Done, or tapping away — and the
 /// outcome is announced ("Saved" / an error that restores the old title). Blank or unchanged text is
 /// not saved.
@@ -43,12 +58,17 @@ class ConversationTitleField extends StatefulWidget {
   /// Shown while the title is empty; "Untitled Conversation" when null.
   final String? hintText;
 
+  /// Maps the stored title to the text drawn at rest (citation debris repaired). Editing and
+  /// saving always use the controller's stored text.
+  final String Function(String)? displayText;
+
   const ConversationTitleField({
     super.key,
     required this.style,
     required this.controller,
     required this.focusNode,
     this.hintText,
+    this.displayText,
   });
 
   @override
@@ -60,6 +80,7 @@ class _ConversationTitleFieldState extends State<ConversationTitleField> {
   void initState() {
     super.initState();
     widget.focusNode?.addListener(_onFocusChanged);
+    widget.controller?.addListener(_onTextChanged);
   }
 
   @override
@@ -69,15 +90,25 @@ class _ConversationTitleFieldState extends State<ConversationTitleField> {
       oldWidget.focusNode?.removeListener(_onFocusChanged);
       widget.focusNode?.addListener(_onFocusChanged);
     }
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller?.removeListener(_onTextChanged);
+      widget.controller?.addListener(_onTextChanged);
+    }
   }
 
   @override
   void dispose() {
     widget.focusNode?.removeListener(_onFocusChanged);
+    widget.controller?.removeListener(_onTextChanged);
     super.dispose();
   }
 
+  void _onTextChanged() {
+    if (mounted) setState(() {});
+  }
+
   void _onFocusChanged() {
+    if (mounted) setState(() {});
     if (widget.focusNode?.hasFocus ?? true) return;
     _save();
   }
@@ -95,8 +126,48 @@ class _ConversationTitleFieldState extends State<ConversationTitleField> {
     }
   }
 
+  String _atRestText(String stored) {
+    final shown = widget.displayText?.call(stored) ?? stored;
+    // A stored title that was only citation debris reads as untitled, never as the raw debris.
+    return shown.isNotEmpty ? shown : (widget.hintText ?? context.l10n.untitledConversation);
+  }
+
   @override
   Widget build(BuildContext context) {
+    final text = widget.controller?.text ?? '';
+    // At rest the title is drawn as text so a long one ends in "…" instead of being cut off; the
+    // field stays underneath (invisible) so a tap still lands in it and starts editing.
+    final preview = widget.displayText?.call(text) ?? text;
+    final atRest = (text.isNotEmpty || preview.isNotEmpty) && !(widget.focusNode?.hasFocus ?? false);
+    final field = _buildField(context);
+    if (!atRest) return field;
+    return Stack(
+      children: [
+        SizedBox(
+          width: double.infinity,
+          child: IgnorePointer(
+            child: ExcludeSemantics(
+              child: Text(
+                _atRestText(text),
+                key: const Key('conversation_title_at_rest'),
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: widget.style,
+              ),
+            ),
+          ),
+        ),
+        Positioned.fill(
+          child: Semantics(
+            label: text.isEmpty ? preview : null,
+            child: Opacity(opacity: 0, alwaysIncludeSemantics: true, child: field),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildField(BuildContext context) {
     return TextField(
       keyboardType: TextInputType.text,
       textInputAction: TextInputAction.done,
@@ -145,6 +216,18 @@ class ReprocessDiscardedWidget extends StatelessWidget {
   }
 }
 
+/// Whether an empty Summary tab shows the failed-processing slot: Retry, or the not-transcribed
+/// notice once the server said a summary retry cannot help. The held detail copy carries no
+/// Home step and is not retryable, so the not-transcribed answer itself must open the slot;
+/// otherwise the tab would offer "Generate Summary", which can only be answered 409 again.
+bool summaryRetrySlotApplies(ServerConversation conversation) {
+  if (conversation.isTranscriptionAllowanceHeld || conversation.isAdmittedForTranscription) return false;
+  return TranscriptionPendingConversations.contains(conversation.id) ||
+      (isFailedConversation(conversation) && !conversation.discarded && !conversation.isLocked) ||
+      conversation.showsSummaryRetry ||
+      (conversation.status == ConversationStatus.failed && !conversation.discarded && !conversation.isLocked);
+}
+
 /// "Summary failed" with Retry, for a row the server marked retryable: its summary pass failed on
 /// a transient error, so a reprocess can still succeed. Success replaces the conversation, which
 /// clears the marker and removes this widget.
@@ -153,12 +236,26 @@ class SummaryRetryWidget extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    return ValueListenableBuilder<Map<String, DateTime>>(
+      valueListenable: TranscriptionPendingConversations.ids,
+      builder: (context, _, __) => _build(context),
+    );
+  }
+
+  Widget _build(BuildContext context) {
     return Consumer<ConversationDetailProvider>(
       builder: (context, provider, child) {
         if (provider.loadingReprocessConversation && provider.reprocessConversationId == provider.conversation.id) {
           return Padding(
             padding: const EdgeInsets.only(top: 18.0),
             child: OmiLoadingState(label: context.l10n.summarizingConversation),
+          );
+        }
+        if (TranscriptionPendingConversations.contains(provider.conversation.id)) {
+          return _SummaryWaitingNotice(
+            key: const Key('conversation_detail_transcription_pending'),
+            title: context.l10n.summaryTranscriptionPendingTitle,
+            body: context.l10n.summaryTranscriptionPendingBody,
           );
         }
         return _SummaryCallToAction(
@@ -168,6 +265,54 @@ class SummaryRetryWidget extends StatelessWidget {
           onPressed: () => provider.reprocessConversation(),
         );
       },
+    );
+  }
+}
+
+/// A centred status: the server is still transcribing, so there is nothing to retry. A recording
+/// held by the free allowance adds its one action (Upgrade).
+class _SummaryWaitingNotice extends StatelessWidget {
+  const _SummaryWaitingNotice({
+    super.key,
+    required this.title,
+    required this.body,
+    this.actionLabel,
+    this.onAction,
+    this.secondaryLabel,
+    this.onSecondary,
+  });
+
+  final String title;
+  final String body;
+  final String? actionLabel;
+  final Future<void> Function()? onAction;
+  final String? secondaryLabel;
+  final Future<void> Function()? onSecondary;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: OmiSpacing.xxl),
+      child: Column(
+        children: [
+          Text(title, style: OmiType.title3, textAlign: TextAlign.center),
+          const SizedBox(height: OmiSpacing.xs),
+          Text(
+            body,
+            style: OmiType.subhead.copyWith(color: OmiColors.textTertiary),
+            textAlign: TextAlign.center,
+          ),
+          if (actionLabel != null && onAction != null) ...[
+            const SizedBox(height: OmiSpacing.xl),
+            OmiButton.secondary(key: const Key('summary_waiting_action'), label: actionLabel!, onPressed: onAction),
+          ],
+          if (secondaryLabel != null && onSecondary != null) ...[
+            const SizedBox(height: OmiSpacing.sm),
+            OmiButton.tertiary(
+                key: const Key('summary_waiting_secondary'), label: secondaryLabel!, onPressed: onSecondary),
+          ],
+        ],
+      ),
     );
   }
 }
@@ -205,6 +350,7 @@ class AppResultDetailWidget extends StatefulWidget {
   final void Function(ConversationSummarySelection selection)? onEditStarted;
   final void Function(ConversationSummarySelection selection)? onEditCancelled;
   final bool Function()? canStartEditing;
+  final ValueChanged<String>? onOpenSource;
   final bool asSliver;
 
   const AppResultDetailWidget({
@@ -218,6 +364,7 @@ class AppResultDetailWidget extends StatefulWidget {
     this.onEditStarted,
     this.onEditCancelled,
     this.canStartEditing,
+    this.onOpenSource,
     this.asSliver = false,
   });
 
@@ -231,6 +378,13 @@ class _AppResultDetailWidgetState extends State<AppResultDetailWidget> {
   FocusNode? _focusNode;
   ConversationSummarySelection? _editingSelection;
   String? _editingOriginalContent;
+
+  /// The store app the attribution row opens. The built-in template ("The Best Summarizer") is a
+  /// local stand-in with no store entry, so its detail page could only fail; it gets no row.
+  App? get _attributionApp {
+    final app = widget.app;
+    return app == null || app.id == builtInSummaryTemplateAppId ? null : app;
+  }
 
   @override
   void dispose() {
@@ -327,7 +481,8 @@ class _AppResultDetailWidgetState extends State<AppResultDetailWidget> {
                         ),
                       ),
           ),
-          if (content.isNotEmpty && !_isEditing && widget.app != null) _buildAppAttribution(context, widget.app!),
+          if (content.isNotEmpty && !_isEditing && _attributionApp != null)
+            _buildAppAttribution(context, _attributionApp!),
         ],
       ),
     );
@@ -377,6 +532,10 @@ class GetAppsWidgets extends StatelessWidget {
   final void Function(ConversationSummarySelection selection)? onEditStarted;
   final void Function(ConversationSummarySelection selection)? onEditCancelled;
   final bool Function()? canStartEditing;
+  final ValueChanged<String>? onOpenSource;
+
+  /// Switches the page to the Transcript tab (the empty state's "Read Full Transcript").
+  final VoidCallback? onOpenTranscript;
   const GetAppsWidgets({
     super.key,
     this.searchQuery = '',
@@ -385,63 +544,121 @@ class GetAppsWidgets extends StatelessWidget {
     this.onEditStarted,
     this.onEditCancelled,
     this.canStartEditing,
+    this.onOpenSource,
+    this.onOpenTranscript,
   });
 
   @override
   Widget build(BuildContext context) {
-    return Consumer<ConversationDetailProvider>(
-      builder: (context, provider, child) {
-        final selection = provider.getSummarySelection();
-        if (selection.kind == ConversationSummaryKind.empty) {
-          final conversation = provider.conversation;
-          // A failed processing pass can be retried the same way as a failed summary.
-          if (conversation.showsSummaryRetry ||
-              (conversation.status == ConversationStatus.failed && !conversation.discarded && !conversation.isLocked)) {
-            return const SliverToBoxAdapter(child: SummaryRetryWidget());
-          }
-          // "Generate Summary" would start a second run while one is already producing it.
+    return ListenableBuilder(
+      // The not-transcribed answer changes which empty state applies, including when it expires.
+      listenable: Listenable.merge([SummaryGenerationV2Gate.listenable, TranscriptionPendingConversations.ids]),
+      builder: (context, _) => Consumer<ConversationDetailProvider>(
+        builder: (context, provider, child) {
+          final redesign = SummaryGenerationV2Gate.isEnabled;
+          // One progress surface: while a summary is being written, the tab shows that, never the
+          // summary it is about to replace (and never a second "Generate Summary").
           if (provider.isReprocessingOpenConversation) {
-            return SliverToBoxAdapter(
-              child: Padding(
-                padding: const EdgeInsets.only(top: 18.0),
-                child: OmiLoadingState(label: context.l10n.summarizingConversation),
-              ),
-            );
+            return const SliverToBoxAdapter(child: SummaryGeneratingState());
           }
-          if (conversation.status == ConversationStatus.processing) {
-            return SliverToBoxAdapter(
-              child: Padding(
-                padding: const EdgeInsets.only(top: 18.0),
-                child: OmiLoadingState(label: context.l10n.processingConversationProgress),
-              ),
-            );
+          final failure = redesign ? provider.summaryFailure : null;
+          final selection = provider.getDisplayedSummarySelection();
+          if (selection.kind == ConversationSummaryKind.empty) {
+            final conversation = provider.conversation;
+            if (conversation.isTranscriptionAllowanceHeld) {
+              final l = context.l10n;
+              final usage = context.watch<UsageProvider?>();
+              final upgradeMinutes = heldRecordingUpgradeLimitMinutes(conversation, usage);
+              Future<void> upgrade() =>
+                  FreemiumSwitchHandler.openHeldRecordingUpgrade(context, source: 'held_recording_detail');
+              // SCA-6157 C (contract v5): held audio processes free once its capture month has closed;
+              // until then this month's minutes can process this conversation now (§4, by conversation).
+              final capturedAt = conversation.startedAt ?? conversation.createdAt;
+              final started = heldFreeProcessingStarted(capturedAt, clock.now());
+              final date = heldFreeDateLabel(OmiDateFormat.of(context).localeName, heldFreeProcessingDate(capturedAt));
+              if (!started && usage != null && usage.hasAllowanceLeft) {
+                // The body offers "…or upgrade": a free plan that can see plans gets the button.
+                final plan = usage.subscription?.subscription.plan;
+                final canUpgrade = upgradeMinutes != null ||
+                    (usage.showSubscriptionUI && plan != null && !plan.isPaid && !plan.isUnknown);
+                return SliverToBoxAdapter(
+                  child: _SummaryWaitingNotice(
+                    key: const Key('conversation_detail_held_recording'),
+                    title: l.summaryTranscriptionPendingTitle,
+                    body: l.heldConversationBody(date),
+                    actionLabel: l.processNow,
+                    onAction: () => processHeldAudioWithMinutes(context, conversationId: conversation.id),
+                    secondaryLabel: canUpgrade ? l.upgrade : null,
+                    onSecondary: canUpgrade ? upgrade : null,
+                  ),
+                );
+              }
+              final offersUpgrade = !started && upgradeMinutes != null;
+              return SliverToBoxAdapter(
+                child: AllowanceBlockObservation(
+                  key: ValueKey(conversation.id),
+                  subscription: offersUpgrade ? usage?.subscription : null,
+                  source: AllowanceBlockShownSource.heldRecordingDetail,
+                  child: _SummaryWaitingNotice(
+                    key: const Key('conversation_detail_held_recording'),
+                    title: l.summaryTranscriptionPendingTitle,
+                    body: started ? l.cloudHeldAudioProcessing : l.cloudHeldAudioStatus(date),
+                    actionLabel: offersUpgrade ? l.upgrade : null,
+                    onAction: offersUpgrade ? upgrade : null,
+                  ),
+                ),
+              );
+            }
+            if (failure != null && !conversation.isAdmittedForTranscription) {
+              return SliverToBoxAdapter(child: SummaryFailureCard(failure: failure));
+            }
+            // A failed processing pass can be retried the same way as a failed summary.
+            if (summaryRetrySlotApplies(conversation)) {
+              return const SliverToBoxAdapter(child: SummaryRetryWidget());
+            }
+            if (conversation.isAdmittedForTranscription || conversation.status == ConversationStatus.processing) {
+              return SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 18.0),
+                  child: OmiLoadingState(label: context.l10n.processingConversationProgress),
+                ),
+              );
+            }
+            if (redesign) return SliverToBoxAdapter(child: SummaryEmptyState(onOpenTranscript: onOpenTranscript));
+            return SliverToBoxAdapter(child: child!);
           }
-          return SliverToBoxAdapter(child: child!);
-        }
 
-        return SliverMainAxisGroup(
-          slivers: [
-            if (!provider.conversation.discarded)
-              AppResultDetailWidget(
-                summarySelection: selection,
-                app: selection.isApp ? provider.findAppById(selection.appId) : null,
-                conversation: provider.conversation,
-                searchQuery: searchQuery,
-                currentResultIndex: currentResultIndex,
-                canStartEditing: canStartEditing,
-                onEditStarted: onEditStarted == null ? null : (_) => onEditStarted!(selection),
-                onEditCancelled: onEditCancelled == null ? null : (_) => onEditCancelled!(selection),
-                onSaveSummarySelection: onSaveSummarySelection,
-                asSliver: true,
-              ),
-            const SliverToBoxAdapter(child: SizedBox(height: OmiSpacing.xs)),
-          ],
-        );
-      },
-      child: _SummaryCallToAction(
-        message: context.l10n.noSummaryForConversation,
-        actionLabel: context.l10n.generateSummary,
-        onPressed: () => showSummarizedAppsSheet(context),
+          return SliverMainAxisGroup(
+            slivers: [
+              if (failure != null) SliverToBoxAdapter(child: SummaryFailureCard(failure: failure)),
+              if (redesign && !provider.conversation.discarded)
+                SliverToBoxAdapter(child: SummarySourceChips(selection: selection)),
+              if (!provider.conversation.discarded)
+                AppResultDetailWidget(
+                  summarySelection: selection,
+                  app: selection.isApp ? provider.findAppById(selection.appId) : null,
+                  conversation: provider.conversation,
+                  searchQuery: searchQuery,
+                  currentResultIndex: currentResultIndex,
+                  canStartEditing: canStartEditing,
+                  onOpenSource: onOpenSource,
+                  onEditStarted: onEditStarted == null ? null : (_) => onEditStarted!(selection),
+                  onEditCancelled: onEditCancelled == null ? null : (_) => onEditCancelled!(selection),
+                  onSaveSummarySelection: onSaveSummarySelection,
+                  asSliver: true,
+                ),
+              const SliverToBoxAdapter(child: SizedBox(height: OmiSpacing.xs)),
+            ],
+          );
+        },
+        child: _SummaryCallToAction(
+          message: context.l10n.noSummaryForConversation,
+          actionLabel: context.l10n.generateSummary,
+          onPressed: () {
+            final provider = context.read<ConversationDetailProvider>();
+            return startSummary(provider, resolvedDefaultSummaryTemplateId(provider));
+          },
+        ),
       ),
     );
   }
@@ -475,7 +692,11 @@ class GetGeolocationWidgets extends StatelessWidget {
     return Selector<ConversationDetailProvider, Geolocation?>(
       selector: (context, provider) {
         if (provider.conversation.discarded) return null;
-        return provider.conversation.geolocation;
+        final geolocation = provider.conversation.geolocation;
+        // Experimental design: a place with no name is not shown at all, instead of a map
+        // captioned "Unknown location".
+        if (ExperimentalDesign.enabled && (geolocation?.address ?? '').trim().isEmpty) return null;
+        return geolocation;
       },
       builder: (context, geolocation, child) {
         return Column(
@@ -562,6 +783,17 @@ extension _AppResultDetailWidgetSliver on _AppResultDetailWidgetState {
       );
     }
 
+    if (selection.sections.isNotEmpty && widget.searchQuery.isEmpty) {
+      return NoteSectionsSliver(
+        sections: selection.sections,
+        transcriptSegments: widget.conversation.transcriptSegments,
+        onOpenSource: widget.onOpenSource,
+        onDoubleTap: widget.onSaveSummarySelection == null || !selection.canEdit(widget.conversation)
+            ? null
+            : () => _startEditing(content),
+      );
+    }
+
     return SliverMainAxisGroup(
       slivers: [
         SliverPadding(
@@ -575,30 +807,40 @@ extension _AppResultDetailWidgetSliver on _AppResultDetailWidgetState {
                 : () => _startEditing(content),
           ),
         ),
-        if (widget.app != null) SliverToBoxAdapter(child: _buildAppAttribution(context, widget.app!)),
+        if (_attributionApp != null) SliverToBoxAdapter(child: _buildAppAttribution(context, _attributionApp!)),
       ],
     );
   }
 
-  /// The app that wrote this summary, opening its page. Omi's own summary (and an app the catalog no
-  /// longer knows) has nowhere to go, so it shows no row; the bottom pill names the source either way.
+  /// The app that wrote this summary, opening its page. Omi's own summary, the built-in template and an
+  /// app the catalog no longer knows have nowhere to go, so they show no row; the bottom pill names the source either way.
   Widget _buildAppAttribution(BuildContext context, App app) {
     const avatarRadius = 12.0;
-    final avatar = CachedNetworkImage(
-      imageUrl: app.getImageUrl(),
-      imageBuilder: (context, imageProvider) =>
-          CircleAvatar(backgroundColor: OmiColors.textPrimary, radius: avatarRadius, backgroundImage: imageProvider),
-      errorWidget: (context, url, error) => CircleAvatar(
-        backgroundColor: OmiColors.textPrimary,
-        radius: avatarRadius,
-        child: const Icon(Icons.error_outline_rounded, size: 12),
-      ),
-      progressIndicatorBuilder: (context, url, progress) => CircleAvatar(
-        backgroundColor: OmiColors.surface2,
-        radius: avatarRadius,
-        child: const OmiSpinner(size: OmiSpinnerSize.small),
-      ),
-    );
+    // An app without an image has nothing to fetch.
+    final avatar = app.image.trim().isEmpty
+        ? CircleAvatar(
+            backgroundColor: OmiColors.surface3,
+            radius: avatarRadius,
+            child: Text(
+              app.name.decodeString.characters.firstOrNull?.toUpperCase() ?? '',
+              style: OmiType.caption.copyWith(fontWeight: FontWeight.w600),
+            ),
+          )
+        : CachedNetworkImage(
+            imageUrl: app.getImageUrl(),
+            imageBuilder: (context, imageProvider) => CircleAvatar(
+                backgroundColor: OmiColors.textPrimary, radius: avatarRadius, backgroundImage: imageProvider),
+            errorWidget: (context, url, error) => CircleAvatar(
+              backgroundColor: OmiColors.textPrimary,
+              radius: avatarRadius,
+              child: const Icon(Icons.error_outline_rounded, size: 12),
+            ),
+            progressIndicatorBuilder: (context, url, progress) => CircleAvatar(
+              backgroundColor: OmiColors.surface2,
+              radius: avatarRadius,
+              child: const OmiSpinner(size: OmiSpinnerSize.small),
+            ),
+          );
 
     return Semantics(
       button: true,

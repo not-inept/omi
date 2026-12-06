@@ -331,6 +331,22 @@ class TestHelperMethods:
         assert "[14:30:45]" in result
         assert '"A dog"' in result
 
+    def test_model_facing_photo_timestamp_uses_labelled_clock(self):
+        from models.conversation_photo import ConversationPhoto
+        from utils.model_text import DisplayClock
+
+        photos = [
+            ConversationPhoto(
+                base64='abc',
+                description='A dog',
+                created_at=datetime(2026, 9, 26, 7, 18, tzinfo=timezone.utc),
+            )
+        ]
+        result = ConversationPhoto.photos_as_string(
+            photos, include_timestamps=True, clock=DisplayClock.from_name('Asia/Ho_Chi_Minh')
+        )
+        assert 'Sat 26 Sep 2026, 14:18 Asia/Ho_Chi_Minh (UTC+07:00)' in result
+
     def test_photo_to_string_no_description(self):
         """Photos with no description should be excluded."""
         from models.conversation_photo import ConversationPhoto
@@ -606,20 +622,6 @@ class TestPhase4ConsumerMigration:
                 assert params == ['uid', 'transcript_segments', 'person_ids']
                 return
         pytest.fail('retrieve_memory_context_params function not found')
-
-    def test_obtain_emotional_message_accepts_segments(self):
-        """obtain_emotional_message no longer accepts Conversation object."""
-        import ast
-        import pathlib
-
-        source = pathlib.Path('utils/llm/chat.py').read_text(encoding='utf-8')
-        tree = ast.parse(source)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == 'obtain_emotional_message':
-                params = [arg.arg for arg in node.args.args]
-                assert params == ['uid', 'transcript_segments', 'person_ids', 'context', 'emotion']
-                return
-        pytest.fail('obtain_emotional_message function not found')
 
     def test_removed_imports_not_present(self):
         """Files that had Conversation import removed no longer import it."""

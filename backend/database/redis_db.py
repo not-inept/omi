@@ -1,7 +1,6 @@
 import ast
 import base64
 import json
-import os
 from typing import Any, Callable, Dict, List, Optional, TypeVar, Union, cast
 from datetime import datetime, timedelta, timezone
 
@@ -19,35 +18,21 @@ from database.api_key_metadata import (
 logger = logging.getLogger(__name__)
 
 
-# redis.Redis is untyped under strict Pyright; treat the client as Any at this
-# SDK boundary. Downstream callers narrow results via the adapter pattern.
-def _redis_connection_kwargs(*, health_check_interval: int = 30) -> dict[str, Any]:
-    """Connection settings shared by the default and bounded Redis clients."""
-    port_env = os.getenv('REDIS_DB_PORT')
-    return {
-        'host': cast(str, os.getenv('REDIS_DB_HOST')),
-        'port': int(port_env) if port_env is not None else 6379,
-        'username': 'default',
-        'password': os.getenv('REDIS_DB_PASSWORD'),
-        'health_check_interval': health_check_interval,
-    }
-
+from database.redis_connection import (
+    redis_connection_kwargs as _redis_connection_kwargs,
+    create_bounded_redis_client as create_bounded_redis_client,
+)
+from utils.other.request_deadline import request_deadline_remaining_seconds
 
 r: Any = redis.Redis(**_redis_connection_kwargs())
+# Deadline-bound request dependencies use bounded connect/read waits so an
+# abandoned executor future cannot strand a worker on Redis.
+_REQUEST_DEADLINE_REDIS_CLIENT: Any = create_bounded_redis_client(1.0)
 
 
-def create_bounded_redis_client(timeout_seconds: float) -> Any:
-    """Create a client for the shared Redis deployment with bounded socket I/O.
-
-    A few best-effort writer-side caches need stricter timeouts than ``r`` so
-    cache outages cannot hold durable writes open. Keep their connection
-    configuration at this shared boundary so Redis settings and harness
-    overrides stay consistent with the rest of the backend.
-    """
-    kwargs = _redis_connection_kwargs()
-    kwargs['socket_connect_timeout'] = timeout_seconds
-    kwargs['socket_timeout'] = timeout_seconds
-    return redis.Redis(**kwargs)
+def request_deadline_redis_client() -> Any:
+    """Return a bounded Redis client only while a request deadline is active."""
+    return r if request_deadline_remaining_seconds() is None else _REQUEST_DEADLINE_REDIS_CLIENT
 
 
 # Longer than the 10-minute max approval TTL (contract §5) plus clock-skew
@@ -188,12 +173,18 @@ def delete_generic_cache(path: str) -> None:
 # ******************************************************
 
 
+# Readers and invalidators share these keys. Version 2 skips unprojected app records.
+PUBLIC_APPROVED_APPS_CACHE_KEY = 'get_public_approved_apps_data:v2'
+POPULAR_APPS_CACHE_KEY = 'get_popular_apps_data:v2'
+_APP_PROJECTION_CACHE_PREFIX = 'apps:projection:v2:'
+
+
 def set_app_cache_by_id(app_id: str, app: Dict[str, Any]) -> None:
-    _cache_set_fail_open(f'apps:{app_id}', json.dumps(app, default=str), 60 * 10)  # 10 minutes cached
+    _cache_set_fail_open(f'{_APP_PROJECTION_CACHE_PREFIX}{app_id}', json.dumps(app, default=str), 60 * 10)
 
 
 def get_app_cache_by_id(app_id: str) -> Optional[Dict[str, Any]]:
-    raw = r.get(f'apps:{app_id}')
+    raw = r.get(f'{_APP_PROJECTION_CACHE_PREFIX}{app_id}')
     if not raw:
         return None
     loaded: object = json.loads(raw)
@@ -201,7 +192,7 @@ def get_app_cache_by_id(app_id: str) -> Optional[Dict[str, Any]]:
 
 
 def delete_app_cache_by_id(app_id: str) -> None:
-    r.delete(f'apps:{app_id}')
+    r.delete(f'{_APP_PROJECTION_CACHE_PREFIX}{app_id}')
 
 
 # ******************************************************
@@ -568,18 +559,46 @@ def remove_daily_summary_to_uid(summary_id: str) -> None:
 
 # VISIIBILTIY OF CONVERSATIONS
 def store_conversation_to_uid(conversation_id: str, uid: str) -> None:
-    r.set(f'memories-visibility:{conversation_id}', uid)
+    r.set(f'memories-visibility:{conversation_id}', uid, ex=86400)
 
 
 def remove_conversation_to_uid(conversation_id: str) -> None:
-    r.delete(f'memories-visibility:{conversation_id}')
+    with r.pipeline(transaction=True) as pipe:
+        pipe.delete(f'memories-visibility:{conversation_id}')
+        pipe.srem('public-memories', conversation_id)
+        pipe.execute()
 
 
 def get_conversation_uid(conversation_id: str) -> str:
-    uid = r.get(f'memories-visibility:{conversation_id}')
-    if not uid:
-        return ''
-    return uid.decode()
+    """Redis is a hint only; Firestore must authorize every public read."""
+    from database.conversations import discover_public_conversation_owner
+    from fastapi import HTTPException
+
+    try:
+        cached = r.get(f'memories-visibility:{conversation_id}')
+    except redis.exceptions.RedisError:  # type: ignore[attr-defined]
+        from utils.observability.fallback import record_fallback
+
+        record_fallback(
+            component='other',
+            from_mode='cache_read',
+            to_mode='firestore',
+            reason='other',
+            outcome='recovered',
+            log=logger,
+        )
+        cached = None
+    cached_uid = cached.decode() if isinstance(cached, bytes) else (cached or '')
+    try:
+        uid = discover_public_conversation_owner(conversation_id, cached_uid)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail='Shared conversation unavailable') from exc
+    if uid:
+        try:
+            store_conversation_to_uid(conversation_id, uid)
+        except redis.exceptions.RedisError:  # type: ignore[attr-defined]
+            _record_cache_write_skipped(f'memories-visibility:{conversation_id}', 'other')
+    return uid
 
 
 def add_public_conversation(conversation_id: str) -> None:
@@ -657,104 +676,6 @@ def get_user_webhook_db(uid: str, wtype: str) -> str:
     if not url:
         return ''
     return url.decode()
-
-
-FILTER_CATEGORY_CAP = 500
-FILTER_CATEGORY_TRIM_BATCH = 128
-FILTER_CATEGORIES = frozenset({'people', 'topics', 'entities', 'dates'})
-
-# allow-oom: trim must still run when the box is at maxmemory (the incident).
-_FILTER_TRIM_LUA = """#!lua flags=allow-oom
-local key = KEYS[1]
-local cap = tonumber(ARGV[1])
-local batch = tonumber(ARGV[2])
-local n = redis.call('SCARD', key)
-if n <= cap then
-  return {n, 0}
-end
-local to_remove = math.min(n - cap, batch)
-redis.call('SPOP', key, to_remove)
-return {redis.call('SCARD', key), to_remove}
-"""
-
-_FILTER_ADMIT_LUA = """
-local key = KEYS[1]
-local member = ARGV[1]
-local cap = tonumber(ARGV[2])
-if redis.call('SISMEMBER', key, member) == 1 then
-  return 0
-end
-if redis.call('SCARD', key) >= cap then
-  return 0
-end
-return redis.call('SADD', key, member)
-"""
-
-_filter_trim_script = None
-_filter_admit_script = None
-
-
-def _filter_category_scripts() -> tuple[Any, Any]:
-    global _filter_trim_script, _filter_admit_script
-    if _filter_trim_script is None or _filter_admit_script is None:
-        # Register into locals first; publish the globals only after both
-        # registrations succeed so a concurrent caller can never observe a
-        # half-initialized pair (which would raise TypeError outside the
-        # RedisError handler in add_filter_category_item).
-        trim = r.register_script(_FILTER_TRIM_LUA)
-        admit = r.register_script(_FILTER_ADMIT_LUA)
-        _filter_trim_script = trim
-        _filter_admit_script = admit
-    return _filter_trim_script, _filter_admit_script
-
-
-def get_filter_category_items(uid: str, category: str, limit: Optional[int] = None) -> List[str]:
-    key = f'users:{uid}:filters:{category}'
-    if limit:
-        # Get random sample if limit specified
-        val = r.srandmember(key, limit)
-    else:
-        # Get all items (existing behavior)
-        val = r.smembers(key)
-
-    if not val:
-        return []
-    return [x.decode() for x in val]
-
-
-def add_filter_category_item(uid: str, category: str, item: str) -> None:
-    """SADD chat-search filter members with a 500-cap; SPOP-trim oversized sets.
-
-    Redis SETs have no insertion order. Trim is random, one batch per call.
-    Fail-open on Redis errors: never fall back to an uncapped SADD.
-    """
-    if category not in FILTER_CATEGORIES or not item:
-        return
-    key = f'users:{uid}:filters:{category}'
-    try:
-        trim, admit = _filter_category_scripts()
-        after, removed = trim(keys=[key], args=[FILTER_CATEGORY_CAP, FILTER_CATEGORY_TRIM_BATCH])
-        after_n = int(after)
-        removed_n = int(removed)
-        if removed_n:
-            logger.info('filter_category_trim removed=%s after=%s', removed_n, after_n)
-        if after_n < FILTER_CATEGORY_CAP:
-            admit(keys=[key], args=[item, FILTER_CATEGORY_CAP])
-    except redis.exceptions.RedisError:  # type: ignore[attr-defined]
-        try:
-            from utils.observability.fallback import record_fallback
-
-            record_fallback(
-                component='other',
-                from_mode='filter_sadd',
-                to_mode='skip',
-                reason='other',
-                outcome='degraded',
-                log=logger,
-            )
-        except Exception:
-            pass
-        return
 
 
 def save_migrated_retrieval_conversation_id(conversation_id: str) -> None:
@@ -854,6 +775,12 @@ def get_user_preferred_app(uid: str) -> Optional[str]:
     return app_id.decode() if app_id else None
 
 
+def clear_user_preferred_app(uid: str) -> None:
+    """Removes the user's preferred app, so automatic processing runs Omi's own summary."""
+    key = f'user:{uid}:preferred_app'
+    r.delete(key)
+
+
 @try_catch_decorator
 def set_user_data_protection_level(uid: str, level: str) -> None:
     """Caches the user's data protection level."""
@@ -879,6 +806,20 @@ def cache_mcp_api_key(hashed_key: str, user_id: str, ttl: int = 3600) -> None:
     api_key_cache.fill_if_active(r, "mcp", hashed_key, [(f'mcp_api_key:{hashed_key}', user_id)], ttl)
 
 
+def claim_mcp_key_first_use(key_id: str, ttl: int = 7 * 24 * 60 * 60) -> bool:
+    """True for the first caller to report this MCP key's first use (telemetry only).
+
+    Concurrent first requests on a new key all read an empty ``last_used_at``;
+    this keeps ``MCP Key First Used`` to one row. Fails open: a Redis error
+    reports the use rather than losing it.
+    """
+    try:
+        return bool(r.set(f'mcp:key:first_use:{key_id}', '1', ex=ttl, nx=True))
+    except Exception as exc:  # noqa: BLE001 - telemetry dedupe must never fail auth
+        logger.warning('mcp key first-use claim failed error=%s', type(exc).__name__)
+        return True
+
+
 @try_catch_decorator
 def cache_mcp_api_key_auth_context(
     hashed_key: str,
@@ -889,8 +830,12 @@ def cache_mcp_api_key_auth_context(
     memory_grant_seeded: bool = True,
     auth_context_version: int = MCP_API_KEY_AUTH_CONTEXT_VERSION,
     ttl: int = 3600,
+    agent: Optional[str] = None,
 ) -> bool:
-    """Caches the user_id, key identity, and scopes for a given MCP API key."""
+    """Caches the user_id, key identity, and scopes for a given MCP API key.
+
+    ``agent`` is a telemetry label (config.mcp_agents); it never affects auth.
+    """
     cache_data = {
         "user_id": user_id,
         "scopes": scopes,
@@ -899,6 +844,8 @@ def cache_mcp_api_key_auth_context(
         "memory_grant_seeded": memory_grant_seeded,
         "auth_context_version": auth_context_version,
     }
+    if agent:
+        cache_data["agent"] = agent
     return api_key_cache.fill_if_active(
         r,
         "mcp",
@@ -1078,6 +1025,48 @@ def release_byok_llm_error_notification_lock(uid: str, provider: str, reason: st
     r.delete(f'users:{uid}:byok_llm_error:{provider}:{reason}')
 
 
+PAYMENT_RECOVERY_NOTIFICATION_TTL_SECONDS = 90 * 24 * 60 * 60
+
+
+def claim_payment_recovery_notification(uid: str, invoice_id: str) -> bool:
+    """Atomically claim one recovery push per owner and current Stripe invoice.
+
+    The 90-day bound comfortably covers Stripe webhook retries and dunning while
+    allowing a distinct later invoice its own notification. Unlike the optional
+    webhook event ledger, this marker also dedupes different event IDs for the
+    same invoice. Redis errors deliberately propagate so the webhook remains
+    retryable and cannot send without a confirmed claim.
+    """
+    return bool(
+        r.set(
+            f'users:{uid}:payment_recovery_notification:{invoice_id}',
+            '1',
+            nx=True,
+            ex=PAYMENT_RECOVERY_NOTIFICATION_TTL_SECONDS,
+        )
+    )
+
+
+TRIAL_ENDING_NOTIFICATION_TTL_SECONDS = 60 * 24 * 60 * 60
+
+
+def claim_trial_ending_notification(uid: str, subscription_id: str, trial_end: int) -> bool:
+    """Atomically claim one trial-ending reminder per subscription and trial end.
+
+    Stripe retries and replays of the same `trial_will_end` event send nothing twice; an
+    extended trial (new `trial_end`) earns its own reminder. Redis errors propagate so the
+    webhook stays retryable and never sends without a confirmed claim.
+    """
+    return bool(
+        r.set(
+            f'users:{uid}:trial_ending_notification:{subscription_id}:{trial_end}',
+            '1',
+            nx=True,
+            ex=TRIAL_ENDING_NOTIFICATION_TTL_SECONDS,
+        )
+    )
+
+
 # ******************************************************
 # ******* IMPORTANT CONVERSATION NOTIFICATIONS *********
 # ******************************************************
@@ -1165,11 +1154,23 @@ if current == 1 or ttl < 0 then
     redis.call('EXPIRE', key, window)
     ttl = window
 end
+if ARGV[3] then
+    local now = redis.call('TIME')
+    local expires_at = now[1] * 1000 + math.floor(now[2] / 1000) + redis.call('PTTL', key)
+    return {1, current, ttl, expires_at}
+end
 return {1, current, ttl}
 """)
 
 _RATE_LIMIT_RELEASE_LUA_SOURCE = """
 local key = KEYS[1]
+if ARGV[1] then
+    local ttl = redis.call('PTTL', key)
+    local now = redis.call('TIME')
+    if ttl < 0 or now[1] * 1000 + math.floor(now[2] / 1000) + ttl ~= tonumber(ARGV[1]) then
+        return 0
+    end
+end
 local current = tonumber(redis.call('GET', key) or '0') or 0
 if current <= 1 then
     redis.call('DEL', key)
@@ -1198,7 +1199,11 @@ def check_rate_limit(key: str, policy: str, max_requests: int, window: int) -> t
         (allowed, remaining, retry_after_seconds)
     """
     redis_key = f'rl:{policy}:{key}'
-    current, ttl = _RATE_LIMIT_LUA(keys=[redis_key], args=[window])
+    redis_client = request_deadline_redis_client()
+    if redis_client is r:
+        current, ttl = _RATE_LIMIT_LUA(keys=[redis_key], args=[window])
+    else:
+        current, ttl = _RATE_LIMIT_LUA(keys=[redis_key], args=[window], client=redis_client)
     remaining = max(0, max_requests - current)
     allowed = current <= max_requests
     retry_after = max(0, ttl) if not allowed else 0
@@ -1220,10 +1225,21 @@ def reserve_rate_limit(
     return allowed, remaining, reset_seconds
 
 
-def release_rate_limit(key: str, policy: str) -> None:
+def reserve_rate_limit_slot(key: str, policy: str, max_requests: int, window: int) -> tuple[bool, int, int | None]:
+    """Reserve a slot and capture its bucket expiry for a guarded refund."""
+    result = _RATE_LIMIT_RESERVE_LUA(
+        keys=[f'rl:{policy}:{key}'], args=[window, max_requests, 1], client=request_deadline_redis_client()
+    )
+    return bool(result[0]), max(0, int(result[2])), int(result[3]) if result[0] else None
+
+
+def release_rate_limit(key: str, policy: str, *, expires_at_ms: int | None = None) -> None:
     """Release one previously admitted reversible rate-limit slot."""
     redis_key = f'rl:{policy}:{key}'
-    _RATE_LIMIT_RELEASE_LUA(keys=[redis_key], args=[])
+    if expires_at_ms is None:
+        _RATE_LIMIT_RELEASE_LUA(keys=[redis_key], args=[])
+    else:
+        _RATE_LIMIT_RELEASE_LUA(keys=[redis_key], args=[expires_at_ms], client=request_deadline_redis_client())
 
 
 # Atomic TTS rate-limit: burst (sliding-window ZSET) + daily char counter.
@@ -1340,7 +1356,9 @@ def try_acquire_listen_lock(uid: str, ttl: int = 7) -> bool:
 def try_acquire_client_device_write_lock(uid: str, client_device_id: str, ttl: int = 600) -> bool:
     """Throttle client_devices registry upserts to once per (uid, device) every `ttl` seconds."""
     try:
-        result = r.set(f'users:{uid}:client_device_write:{client_device_id}', '1', ex=ttl, nx=True)
+        result = request_deadline_redis_client().set(
+            f'users:{uid}:client_device_write:{client_device_id}', '1', ex=ttl, nx=True
+        )
         return result is not None
     except Exception:
         return True
@@ -1353,7 +1371,7 @@ def try_acquire_user_platform_write_lock(uid: str, platform: str, ttl: int = 600
     change immediately.
     """
     try:
-        result = r.set(f'users:{uid}:platform_write:{platform}', '1', ex=ttl, nx=True)
+        result = request_deadline_redis_client().set(f'users:{uid}:platform_write:{platform}', '1', ex=ttl, nx=True)
         return result is not None
     except Exception:
         # Fail-open: if Redis is down, let the caller write through. Firestore
@@ -1472,10 +1490,88 @@ def try_acquire_daily_summary_lock(uid: str, date: str, ttl: int = 60 * 60 * 2) 
     return result is not None
 
 
+def try_acquire_ai_profile_refresh_lock(uid: str, ttl: int = 10 * 60) -> bool:
+    """Exclusive in-progress AI-profile refresh for one owner; released when the run ends."""
+    result = r.set(f'users:{uid}:ai_profile_refresh_lock', '1', ex=ttl, nx=True)
+    return result is not None
+
+
+# The cooldown value also records independent demand while a conversation
+# attempt is active. One key keeps admission and handoff atomic across pods.
+_AI_PROFILE_ADMIT = """
+if redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2], 'NX') then
+    return 1
+end
+local owner = redis.call('GET', KEYS[1])
+if ARGV[1] == '1' and owner and string.match(owner, '^conversation:[0-9a-f]+$') then
+    redis.call('SET', KEYS[1], owner .. ':pending', 'KEEPTTL')
+end
+return 0
+"""
+
+_AI_PROFILE_SETTLE = """
+local owner = redis.call('GET', KEYS[1])
+local pending = owner == ARGV[1] .. ':pending'
+if owner ~= ARGV[1] and not pending then
+    return 0
+end
+if ARGV[2] == 'source_fenced' then
+    if pending then
+        redis.call('SET', KEYS[1], ARGV[1] .. ':independent', 'KEEPTTL')
+        return 1
+    end
+    redis.call('DEL', KEYS[1])
+elseif ARGV[2] == 'clear' then
+    redis.call('DEL', KEYS[1])
+else
+    redis.call('SET', KEYS[1], '1', 'KEEPTTL')
+end
+return 0
+"""
+
+
+def try_acquire_ai_profile_auto_cooldown(uid: str, ttl: int = 60 * 60, *, token: str | None = None) -> bool:
+    """Admit an automatic attempt or record independent demand on an active conversation attempt."""
+    owner = '1' if token is None else f'conversation:{token}'
+    return bool(r.eval(_AI_PROFILE_ADMIT, 1, f'users:{uid}:ai_profile_auto_cooldown', owner, ttl))
+
+
+def settle_ai_profile_auto_cooldown(uid: str, token: str, *, source_fenced: bool) -> bool:
+    """Settle only our attempt and reserve the cooldown for any owed independent retry."""
+    outcome = 'source_fenced' if source_fenced else 'settled'
+    return bool(
+        r.eval(_AI_PROFILE_SETTLE, 1, f'users:{uid}:ai_profile_auto_cooldown', f'conversation:{token}', outcome)
+    )
+
+
+def finish_ai_profile_auto_retry(uid: str, token: str, *, clear: bool) -> None:
+    """Release or settle the handoff only while it still owns the cooldown."""
+    outcome = 'clear' if clear else 'settled'
+    r.eval(_AI_PROFILE_SETTLE, 1, f'users:{uid}:ai_profile_auto_cooldown', f'conversation:{token}:independent', outcome)
+
+
+def release_ai_profile_refresh_lock(uid: str) -> None:
+    r.delete(f'users:{uid}:ai_profile_refresh_lock')
+
+
 def try_acquire_daily_wear_lock(uid: str, date: str, ttl: int = 60 * 60 * 24) -> bool:
     """At most one wear FCM per uid per UTC day. True iff this caller may send."""
     result = r.set(f'users:{uid}:daily_wear_lock:{date}', '1', ex=ttl, nx=True)
     return result is not None
+
+
+def try_mark_capture_day(uid: str, day: str, ttl: int = 8 * 24 * 60 * 60) -> bool:
+    """First completed conversation for this uid and captured UTC day. True iff this caller is first.
+
+    Runs on the conversation persist path, so it uses the client with bounded waits.
+    """
+    result = _REQUEST_DEADLINE_REDIS_CLIENT.set(f'users:{uid}:capture_day:{day}', '1', ex=ttl, nx=True)
+    return result is not None
+
+
+def release_capture_day(uid: str, day: str) -> None:
+    """Give the day back when its mark was not accepted, so a later conversation sends it."""
+    _REQUEST_DEADLINE_REDIS_CLIENT.delete(f'users:{uid}:capture_day:{day}')
 
 
 def release_daily_summary_lock(uid: str, date: str) -> None:
@@ -1507,7 +1603,11 @@ end
 
 def release_token_lock(key: str, token: str) -> None:
     """Release a shared Redis lease only while the caller's token owns it."""
-    _RELEASE_NOTIFICATIONS_JOB_RUN_LOCK_LUA(keys=[key], args=[token])
+    client = request_deadline_redis_client()
+    if client is r:
+        _RELEASE_NOTIFICATIONS_JOB_RUN_LOCK_LUA(keys=[key], args=[token])
+    else:
+        _RELEASE_NOTIFICATIONS_JOB_RUN_LOCK_LUA(keys=[key], args=[token], client=client)
 
 
 def try_acquire_notifications_job_run_lock(token: str, ttl: int = 55 * 60) -> bool:
@@ -1536,7 +1636,7 @@ def set_credits_invalidation_signal(uid: str, ttl: int = 120) -> None:
     TTL is 2 min — long enough for all streams to see it on their next 60s tick.
     Uses GET (not GETDEL) so multiple concurrent streams all see the signal.
     """
-    r.set(f'credits_invalidated:{uid}', '1', ex=ttl)
+    request_deadline_redis_client().set(f'credits_invalidated:{uid}', '1', ex=ttl)
 
 
 @try_catch_decorator

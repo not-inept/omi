@@ -38,6 +38,8 @@ except ImportError:  # pragma: no cover - defensive, the dependency is pinned
         """Fallback when google-api-core is unavailable."""
 
 
+from database.firestore_retry import FIRESTORE_NO_RETRY
+
 # Response header set on the three list routes when the read was cut short by
 # the budget. Conversations and memories return bare arrays — the wire body
 # cannot grow an envelope without breaking released clients — so the header is
@@ -66,6 +68,23 @@ LIST_READ_DEFAULT_MAX_DOCUMENTS = 25_000
 LIST_READ_MIN_RPC_SECONDS = 0.05
 
 BudgetExhaustionReason = str  # 'deadline' | 'documents'
+
+
+def indexed_list_reads_enabled() -> bool:
+    """Dark rollout of index-gated memory and slim conversation list reads."""
+    return os.getenv('OMI_INDEXED_LIST_READS_ENABLED', '').strip().lower() in {'1', 'true', 'on', 'yes'}
+
+
+def canonical_demand_window_enabled() -> bool:
+    """Size raw canonical reads to page demand without changing candidate policy."""
+    return os.getenv('OMI_CANONICAL_DEMAND_WINDOW_ENABLED', '').strip().lower() != 'false'
+
+
+def canonical_scan_window_size(demand: int, raw_chunk: int, *, indexed: bool, filtered: bool = False) -> int:
+    """Keep indexed batching unchanged; remove only surplus raw candidates."""
+    if indexed:
+        return min(500, demand)
+    return min(raw_chunk, demand) if canonical_demand_window_enabled() and not filtered else raw_chunk
 
 
 def _env_float(name: str) -> Optional[float]:
@@ -104,7 +123,14 @@ def resolve_list_read_budget_seconds() -> float:
     return LIST_READ_DEFAULT_BUDGET_SECONDS
 
 
-def resolve_list_read_max_documents() -> int:
+def resolve_list_read_max_documents(*, owner_uid: Optional[str] = None, context: Any = None) -> int:
+    """Single injectable document-limit authority for request budgets.
+
+    API routes supply the authenticated owner and authorization context, never
+    a client header/query identity. A future api_max_reads_per_request entitlement
+    belongs here; no plan lookup or extra read is performed today. Existing env
+    overrides and the 25,000-document fallback keep their released semantics.
+    """
     override = _env_int('OMI_LIST_READ_MAX_DOCUMENTS')
     if override is not None and override > 0:
         return override
@@ -136,6 +162,7 @@ class ListReadBudget:
         route: str = '',
         clock: Callable[[], float] = time.monotonic,
         started_monotonic: Optional[float] = None,
+        strict_documents: bool = False,
     ) -> None:
         self.route = route
         self._deadline = float(deadline_monotonic)
@@ -148,6 +175,7 @@ class ListReadBudget:
         self._exhaustion: Optional[BudgetExhaustionReason] = None
         # Aggregate counters (telemetry only — never user-identifying).
         self.docs_scanned = 0
+        self.strict_documents = strict_documents
 
     @classmethod
     def for_request(
@@ -157,7 +185,10 @@ class ListReadBudget:
         route: str,
         seconds: Optional[float] = None,
         max_documents: Optional[int] = None,
+        owner_uid: Optional[str] = None,
+        context: Any = None,
         clock: Callable[[], float] = time.monotonic,
+        strict_documents: bool = False,
     ) -> "ListReadBudget":
         """Build the route's budget from the middleware-stamped request start."""
         started = None
@@ -169,13 +200,18 @@ class ListReadBudget:
             # Direct handler calls (tests) have no middleware stamp.
             started = now
         budget_seconds = resolve_list_read_budget_seconds() if seconds is None else max(0.0, float(seconds))
-        docs = resolve_list_read_max_documents() if max_documents is None else int(max_documents)
+        docs = (
+            resolve_list_read_max_documents(owner_uid=owner_uid, context=context)
+            if max_documents is None
+            else int(max_documents)
+        )
         return cls(
             deadline_monotonic=float(started) + budget_seconds,
             max_documents=docs,
             route=route,
             clock=clock,
             started_monotonic=float(started),
+            strict_documents=strict_documents,
         )
 
     # -- inspection ---------------------------------------------------------
@@ -237,6 +273,11 @@ class ListReadBudget:
         the Firestore client itself raise ``DeadlineExceeded`` a headroom
         before that, which callers map to the truncated outcome.
         """
+        if _strict_document_budget(self):
+            self.check()
+            if self.remaining_documents == 0:
+                self.mark_exhausted('documents')
+                raise ListReadBudgetExhausted('documents')
         remaining = self.remaining_seconds
         if remaining <= LIST_READ_MIN_RPC_SECONDS:
             self._exhaustion = 'deadline'
@@ -267,7 +308,10 @@ def list_read_budget_for_request(
     route: str,
     seconds: Optional[float] = None,
     max_documents: Optional[int] = None,
+    owner_uid: Optional[str] = None,
+    context: Any = None,
     clock: Callable[[], float] = time.monotonic,
+    strict_documents: bool = False,
 ) -> ListReadBudget:
     """Route-facing factory: the one budget shared by a list GET's reads."""
     return ListReadBudget.for_request(
@@ -275,8 +319,23 @@ def list_read_budget_for_request(
         route=route,
         seconds=seconds,
         max_documents=max_documents,
+        owner_uid=owner_uid,
+        context=context,
         clock=clock,
+        strict_documents=strict_documents,
     )
+
+
+def _strict_document_budget(budget: Any) -> bool:
+    return getattr(budget, 'strict_documents', False) is True
+
+
+def _strict_query_window(query: Any, budget: ListReadBudget) -> Any:
+    if not _strict_document_budget(budget):
+        return query
+    existing = getattr(query, '_limit', None)
+    allowed = min(existing, budget.remaining_documents) if isinstance(existing, int) else budget.remaining_documents
+    return query.limit(allowed)
 
 
 def budgeted_stream_list(query: Any, budget: Optional[ListReadBudget]) -> List[Any]:
@@ -290,31 +349,66 @@ def budgeted_stream_list(query: Any, budget: Optional[ListReadBudget]) -> List[A
     if budget is None:
         return list(query.stream())
     timeout = budget.rpc_timeout()
+    query = _strict_query_window(query, budget)
     try:
-        iterator = query.stream(timeout=timeout)
+        iterator = query.stream(timeout=timeout, retry=FIRESTORE_NO_RETRY)
     except TypeError:
         # Test fakes predating the budget seam do not accept a timeout kwarg;
         # the deadline still bites on the next charge/check.
         iterator = query.stream()
-    try:
-        docs = list(iterator)
     except _FirestoreDeadlineExceeded as exc:
+        # A client that starts the RPC eagerly raises here instead of mid-iteration.
         budget.mark_exhausted('deadline')
         raise ListReadBudgetExhausted('deadline') from exc
-    budget.charge(len(docs))
+    docs: List[Any] = []
+    exhausted: Optional[_FirestoreDeadlineExceeded] = None
+    try:
+        try:
+            # Accumulate the full bounded page so the charge equals the rows
+            # the RPC physically fetched; a streaming loop abandoned at the
+            # allowance would under-count them (budget == physical reads).
+            for doc in iterator:
+                docs.append(doc)
+        except _FirestoreDeadlineExceeded as exc:
+            exhausted = exc
+            budget.mark_exhausted('deadline')
+        finally:
+            close = getattr(iterator, 'close', None)
+            if callable(close):
+                close()
+        if docs or _strict_document_budget(budget):
+            budget.charge(max(1, len(docs)) if _strict_document_budget(budget) else len(docs))
+        else:
+            budget.check()
+    except ListReadBudgetExhausted as exc:
+        setattr(exc, 'partial_snapshots', docs)
+        raise
+    if exhausted is not None:
+        failure = ListReadBudgetExhausted('deadline')
+        setattr(failure, 'partial_snapshots', docs)
+        raise failure from exhausted
     return docs
 
 
-def budgeted_get_all(client: Any, refs: Iterable[Any], budget: Optional[ListReadBudget]) -> List[Any]:
-    """Materialize ``client.get_all(refs)`` under the budget."""
+def budgeted_get_all(
+    client: Any, refs: Iterable[Any], budget: Optional[ListReadBudget], *, field_paths: Optional[List[str]] = None
+) -> List[Any]:
+    """Materialize ``client.get_all(refs)`` under the budget.
+
+    ``field_paths`` (when given) is the read's projection, as on a query's ``select``.
+    """
     ref_list = list(refs)
+    projection = {'field_paths': field_paths} if field_paths else {}
     if budget is None:
-        return list(client.get_all(ref_list))
+        return list(client.get_all(ref_list, **projection))
     timeout = budget.rpc_timeout()
+    if _strict_document_budget(budget) and len(ref_list) > budget.remaining_documents:
+        budget.mark_exhausted('documents')
+        raise ListReadBudgetExhausted('documents')
     try:
-        snapshots = list(client.get_all(ref_list, timeout=timeout))
+        snapshots = list(client.get_all(ref_list, timeout=timeout, retry=FIRESTORE_NO_RETRY, **projection))
     except TypeError:
-        snapshots = list(client.get_all(ref_list))
+        snapshots = list(client.get_all(ref_list, **projection))
     except _FirestoreDeadlineExceeded as exc:
         budget.mark_exhausted('deadline')
         raise ListReadBudgetExhausted('deadline') from exc
@@ -329,19 +423,31 @@ def budgeted_get_all(client: Any, refs: Iterable[Any], budget: Optional[ListRead
     return snapshots
 
 
-def budgeted_document_get(reference: Any, budget: Optional[ListReadBudget]) -> Any:
+def budgeted_document_get(
+    reference: Any,
+    budget: Optional[ListReadBudget],
+    *,
+    transaction: Any = None,
+    field_paths: Optional[List[str]] = None,
+    max_timeout: Optional[float] = None,
+) -> Any:
     """``reference.get()`` under the budget."""
+    read_options: dict[str, Any] = {'transaction': transaction} if transaction is not None else {}
+    if field_paths is not None:
+        read_options['field_paths'] = field_paths
     if budget is None:
-        return reference.get()
+        return reference.get(**read_options)
     timeout = budget.rpc_timeout()
+    if max_timeout is not None:
+        timeout = min(timeout, max_timeout)
     try:
-        snapshot = reference.get(timeout=timeout)
+        snapshot = reference.get(**read_options, timeout=timeout, retry=FIRESTORE_NO_RETRY)
     except TypeError:
-        snapshot = reference.get()
+        snapshot = reference.get(**read_options)
     except _FirestoreDeadlineExceeded as exc:
         budget.mark_exhausted('deadline')
         raise ListReadBudgetExhausted('deadline') from exc
-    if getattr(snapshot, 'exists', False):
+    if _strict_document_budget(budget) or getattr(snapshot, 'exists', False):
         budget.charge(1)
     return snapshot
 
@@ -350,7 +456,7 @@ _STREAM_RETRY_UNSET = object()
 
 
 def budgeted_stream_iter(
-    query: Any, budget: Optional[ListReadBudget], *, retry: Any = _STREAM_RETRY_UNSET
+    query: Any, budget: Optional[ListReadBudget], *, retry: Any = _STREAM_RETRY_UNSET, transaction: Any = None
 ) -> Iterable[Any]:
     """Iterate ``query.stream()`` lazily under the budget, charging per row.
 
@@ -359,36 +465,52 @@ def budgeted_stream_iter(
     prefix. Deadline exceptions from the budget-derived RPC timeout become the
     typed exhaustion after the partial rows have been produced.
 
-    ``retry`` is forwarded to ``query.stream`` only when given. Firestore's
-    default query retry also retries ``DeadlineExceeded``, which restarts the
-    derived timeout; a bounded scan passes a retry that excludes it.
+    ``retry`` is forwarded to ``query.stream`` only when given; an omitted
+    retry means the shared no-retry policy (:data:`FIRESTORE_NO_RETRY`) for
+    budgeted streams, since Firestore's default query retry also retries
+    ``DeadlineExceeded`` and would restart the derived timeout. A bounded
+    scan may still pass an explicit retry that excludes it.
+
+    ``transaction`` (when given) reads at that transaction's snapshot.
     """
+    in_transaction = {} if transaction is None else {'transaction': transaction}
     if budget is None:
-        yield from query.stream()
+        yield from query.stream(**in_transaction)
         return
     timeout = budget.rpc_timeout()
-    stream_kwargs = {'timeout': timeout}
+    query = _strict_query_window(query, budget)
+    stream_kwargs = {'timeout': timeout, 'retry': FIRESTORE_NO_RETRY, **in_transaction}
     if retry is not _STREAM_RETRY_UNSET:
         stream_kwargs['retry'] = retry
     try:
         iterator = query.stream(**stream_kwargs)
     except TypeError:
+        if in_transaction:
+            raise
         try:
             # Test fakes predating the retry seam accept timeout only.
             iterator = query.stream(timeout=timeout)
         except TypeError:
             # Test fakes predating the budget seam do not accept a timeout kwarg.
             iterator = query.stream()
+    except _FirestoreDeadlineExceeded as exc:
+        budget.mark_exhausted('deadline')
+        raise ListReadBudgetExhausted('deadline') from exc
+    iterator = iter(iterator)
+    emitted = False
     try:
         while True:
             try:
                 doc = next(iterator)
             except StopIteration:
+                if not emitted and _strict_document_budget(budget):
+                    budget.charge(1)
                 return
             except _FirestoreDeadlineExceeded as exc:
                 budget.mark_exhausted('deadline')
                 raise ListReadBudgetExhausted('deadline') from exc
             budget.charge(1)
+            emitted = True
             yield doc
     finally:
         close = getattr(iterator, 'close', None)

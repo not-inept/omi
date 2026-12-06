@@ -2,10 +2,14 @@
 # retain provider implicit caching; no persistent explicit owner cache by default.
 default: implicit
 prefixes:
-  omi:auto:desktop-vertex-: explicit
+  omi:auto:desktop-vertex-: implicit
+providers:
+  openai:
+    prefixes:
+      omi:auto:desktop-vertex-: explicit
 lanes:
-  omi:auto:dream-reasoning: explicit
-  omi:auto:dream-verify: explicit
+  omi:auto:dream-reasoning: implicit
+  omi:auto:dream-verify: implicit
   omi:auto:chat-agent: explicit
   omi:auto:chat-graph: explicit
   omi:auto:chat-responses: explicit
@@ -17,6 +21,9 @@ lanes:
   omi:auto:file-chat-documents: explicit
   omi:auto:memory-l2: explicit
   omi:auto:memory-l2-flex: explicit
+  # Callers that send their own breakpoint or cache options keep them; the lane
+  # default now places an explicit breakpoint on the shared outline prefix.
+  omi:auto:conversation-v3-outline: explicit
   omi:auto:conv-structure: explicit
   omi:auto:conv-app-result: explicit
   omi:auto:memory-l1: explicit

@@ -1,17 +1,22 @@
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import 'package:omi/pages/paywall/new_owner_offer_sheet.dart';
+import 'package:omi/providers/usage_provider.dart';
+import 'package:omi/pages/paywall/trial_paywall_page.dart';
 
 import 'package:url_launcher/url_launcher.dart';
 
 import 'package:omi/backend/http/api/announcements.dart';
 import 'package:omi/backend/preferences.dart';
+import 'package:omi/pages/activity/activity_page.dart';
 import 'package:omi/pages/announcements/changelog_sheet.dart';
 import 'package:omi/pages/conversations/auto_sync_page.dart';
 import 'package:omi/pages/conversations/sync_page.dart';
 import 'package:omi/pages/goals/goals_page.dart';
 import 'package:omi/pages/memories/page.dart';
-import 'package:omi/pages/onboarding/speech_profile_widget.dart';
 import 'package:omi/pages/payments/payments_page.dart';
 import 'package:omi/pages/referral/referral_page.dart';
+import 'package:omi/pages/settings/connect_agent/connect_agent_page.dart';
 import 'package:omi/pages/settings/conversation_display_settings.dart';
 import 'package:omi/pages/settings/conversation_timeout_dialog.dart';
 import 'package:omi/pages/settings/custom_vocabulary_page.dart';
@@ -22,6 +27,7 @@ import 'package:omi/pages/settings/developer.dart';
 import 'package:omi/pages/settings/device_settings.dart';
 import 'package:omi/pages/settings/import_history_page.dart';
 import 'package:omi/pages/settings/integrations_page.dart';
+import 'package:omi/pages/settings/task_integrations_page.dart';
 import 'package:omi/pages/settings/language_settings_page.dart';
 import 'package:omi/pages/settings/notifications_settings_page.dart';
 import 'package:omi/pages/settings/people.dart';
@@ -34,7 +40,7 @@ import 'package:omi/pages/settings/sign_out.dart';
 import 'package:omi/pages/settings/transcription_settings_page.dart';
 import 'package:omi/pages/settings/usage_page.dart';
 import 'package:omi/pages/settings/voice_settings_page.dart';
-import 'package:omi/ui/ui.dart';
+import 'package:omi/pages/voice_profile/voice_profile_page.dart';
 import 'package:omi/utils/other/temp.dart';
 import 'package:omi/utils/platform/platform_manager.dart';
 
@@ -62,10 +68,21 @@ Future<void> openSettingsDestination(BuildContext context, SettingsDestination d
     case SettingsDestination.helpGroup:
       PlatformManager.instance.analytics.settingsPageOpened(pageName: 'help_and_about');
       await routeToPage(context, const HelpAboutGroupPage());
+    case SettingsDestination.activity:
+      await routeToPage(context, const ActivityPage());
     case SettingsDestination.notifications:
       await routeToPage(context, const NotificationsSettingsPage());
     case SettingsDestination.planAndUsage:
       await routeToPage(context, const UsagePage());
+    case SettingsDestination.upgrade:
+      PlatformManager.instance.analytics.track('Settings Upgrade Row Tapped');
+      final usage = context.read<UsageProvider>();
+      if (usage.subscription?.trialEligible == true && usage.subscription?.subscription.plan.isPaid != true) {
+        final bought = await routeToPage(context, const TrialPaywallPage(source: 'settings'));
+        if (bought != true && context.mounted) await NewOwnerCloseOffer.showAfterClose(context, source: 'settings');
+      } else {
+        await routeToPage(context, const UsagePage());
+      }
     case SettingsDestination.offlineSync:
       final page = SharedPreferencesUtil().deviceSupportsMultiFileSync ? const AutoSyncPage() : const SyncPage();
       await routeToPage(context, page);
@@ -73,6 +90,8 @@ Future<void> openSettingsDestination(BuildContext context, SettingsDestination d
       await routeToPage(context, const DeviceSettings());
     case SettingsDestination.integrations:
       await routeToPage(context, const IntegrationsPage());
+    case SettingsDestination.taskIntegrations:
+      await routeToPage(context, const TaskIntegrationsPage());
     case SettingsDestination.permissions:
       PlatformManager.instance.analytics.permissionsSettingsOpened();
       await routeToPage(context, const PermissionsPage());
@@ -112,7 +131,7 @@ Future<void> openSettingsDestination(BuildContext context, SettingsDestination d
     case SettingsDestination.developer:
       await routeToPage(context, const DeveloperSettingsPage());
     case SettingsDestination.connectAgent:
-      await openDeveloperHome();
+      await openConnectAgent(context);
     case SettingsDestination.feedback:
       final url = Uri.parse('https://feedback.omi.me/');
       if (await canLaunchUrl(url)) await launchUrl(url, mode: LaunchMode.inAppBrowserView);
@@ -128,33 +147,23 @@ Future<void> openSettingsDestination(BuildContext context, SettingsDestination d
   }
 }
 
-/// The web developer home: copy-paste agent setup prompts plus MCP and Developer API keys. Every
-/// client sends people here rather than keeping its own copy of agent setup.
-final developerHomeUrl = Uri.parse('https://app.omi.me/developers');
-
-Future<void> openDeveloperHome() async {
+/// Connect an Agent: ChatGPT in one tap, and agents with their own computer through a prompt that
+/// carries a one-time key link.
+Future<void> openConnectAgent(BuildContext context) async {
   PlatformManager.instance.analytics.settingsPageOpened(pageName: 'connect_agent');
-  await launchUrl(developerHomeUrl, mode: LaunchMode.externalApplication);
+  await routeToPage(context, const ConnectAgentPage());
 }
 
-/// The one voice-profile flow: the guided introduction (#14514), where sentence starters become
-/// the voice sample, memories and a goal. Every entry point opens it, with or without an existing
-/// voice profile; the older question-based redo page is no longer reachable (see the PR notes).
-Future<void> openVoiceProfile(BuildContext context) async {
+/// The web developer home: MCP and Developer API keys and their setup prompts, linked from the
+/// bottom of Connect an Agent.
+final developerHomeUrl = Uri.parse('https://app.omi.me/developers');
+
+/// The one voice-profile flow, from Settings and Home's "Teach Omi your voice" card: the same
+/// free-talk capture as first run (`TeachVoiceView`), on its own page. It records a real
+/// conversation and replaces the voice profile, with or without an existing one.
+Future<bool?> openVoiceProfile(BuildContext context, {VoiceProfileEntry entry = VoiceProfileEntry.settings}) async {
   PlatformManager.instance.analytics.pageOpened('Profile Speech Profile');
-  await routeToPage(
-    context,
-    Builder(
-      builder: (routeContext) => Scaffold(
-        appBar: AppBar(leading: const OmiBackButton()),
-        body: SpeechProfileWidget(
-          flowSource: 'settings',
-          goNext: () => Navigator.of(routeContext).pop(),
-          onSkip: () => Navigator.of(routeContext).pop(),
-        ),
-      ),
-    ),
-  );
+  return await routeToPage(context, VoiceProfilePage(entry: entry)) as bool?;
 }
 
 /// Help center languages (checked 2026-09-24); any other app language opens English.

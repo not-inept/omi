@@ -1,4 +1,3 @@
-import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -18,9 +17,12 @@ from database.announcements import (
     get_general_announcements,
     get_pending_announcements,
     get_recent_changelogs,
+    is_announcement_dismissed,
     update_announcement,
 )
 from models.announcement import Announcement, AnnouncementType, Display, Targeting
+from utils import maintenance_notice
+from utils.admin_key import has_valid_admin_key
 from utils.other import endpoints as auth_endpoints
 
 router = APIRouter()
@@ -159,6 +161,11 @@ def get_pending_announcements_endpoint(
         firmware_version=firmware_version,
         device_model=device_model,
     )
+    # Not stored in `announcements`: the switch is the Omi flag store rule, which a write freeze or a
+    # move of the customer database does not touch (utils/maintenance_notice.py).
+    notice = maintenance_notice.notice_for_uid(uid)
+    if notice is not None and not is_announcement_dismissed(uid, notice.id):
+        announcements = [maintenance_notice.as_announcement(notice), *announcements]
     return announcements
 
 
@@ -191,7 +198,7 @@ def dismiss_announcement_endpoint(
     """
     # Verify announcement exists
     announcement = get_announcement_by_id(announcement_id)
-    if not announcement:
+    if not announcement and announcement_id.strip() not in maintenance_notice.notice_ids():
         raise HTTPException(status_code=404, detail="Announcement not found")
 
     success = dismiss_announcement(uid, announcement_id, data.cta_clicked)
@@ -204,9 +211,7 @@ def dismiss_announcement_endpoint(
 
 
 def _verify_admin_key(secret_key: str):
-    """Verify the secret key matches the ADMIN_KEY environment variable."""
-    admin_key = os.getenv("ADMIN_KEY")
-    if not admin_key or secret_key != admin_key:
+    if not has_valid_admin_key(secret_key):
         raise HTTPException(status_code=403, detail="You are not authorized to perform this action")
 
 
@@ -360,6 +365,8 @@ def update_announcement_endpoint(
         raise HTTPException(status_code=400, detail="No fields to update")
 
     updated = update_announcement(announcement_id, updates)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Announcement not found")
     return updated
 
 

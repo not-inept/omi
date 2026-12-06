@@ -694,7 +694,6 @@ export type OmiBridgeApi = {
   getLocalConversation: (id: string) => Promise<LocalConversation | null>
   listLocalConversations: () => Promise<LocalConversation[]>
   deleteLocalConversation: (id: string) => Promise<void>
-  deleteJitConversationKeyframe: (id: string) => Promise<void>
   updateLocalConversationTitle: (id: string, title: string) => Promise<void>
   /** Persist an outbox transition for a local conversation (cloud sync). */
   updateLocalConversationSync: (id: string, patch: ConversationSyncPatch) => Promise<void>
@@ -818,7 +817,7 @@ export type OmiBridgeApi = {
   /** Open a Stripe Checkout URL in a modal in-app window; resolves when the flow
    *  completes ('success'/'cancel' at the backend redirect) or the user closes it
    *  ('closed'). Only displays Stripe's hosted page — completes no payment. */
-  openCheckout: (url: string) => Promise<CheckoutOutcome>
+  openCheckout: (url: string, onShown: () => void) => Promise<CheckoutOutcome>
   /** Open a web URL (e.g. the Stripe customer portal) in the system browser. */
   openExternalUrl: (url: string) => Promise<boolean>
   /** Poll an external-integration developer's setup-completed webhook from the
@@ -838,21 +837,17 @@ export type OmiBridgeApi = {
     cb: (p: { deleted: number; failed: number; total: number; done: boolean }) => void
   ) => () => void
   // --- Track 3 (AI user profile) ---
-  // Once-daily synthesized "about the user" doc, generated + stored + synced in
-  // the main process. The renderer pushes a session (Firebase token + base URLs)
-  // since the token lives renderer-side, and drives generation.
+  // The backend owns the synthesized "about the user" profile (generation,
+  // cadence, storage). Main is a reader: it caches the last GET for its prompt
+  // consumers and proxies refresh/edit/delete. The renderer still pushes a session
+  // (Firebase token + base URLs) since the token lives renderer-side.
   aiProfileSetSession: (
     session: { apiBase: string; desktopApiBase: string; token: string } | null
   ) => Promise<void>
-  aiProfileGenerateNow: (session?: {
-    apiBase: string
-    desktopApiBase: string
-    token: string
-  }) => Promise<AiUserProfileRecord>
-  aiProfileGetLatest: () => Promise<AiUserProfileRecord | null>
-  aiProfileEdit: (id: number, text: string) => Promise<void>
-  aiProfileDelete: (id: number) => Promise<void>
-  aiProfileDeleteAll: () => Promise<void>
+  aiProfileGet: () => Promise<AiProfileResult<AiUserProfile | null>>
+  aiProfileRefresh: () => Promise<AiProfileResult<AiUserProfile>>
+  aiProfileEdit: (text: string) => Promise<AiProfileResult<AiUserProfile>>
+  aiProfileDelete: () => Promise<AiProfileResult<null>>
   // --- Main-process token PULL (session freshness) ---
   // The push relay above can stall when this hidden window's background timers are
   // throttled, leaving main's cached token expired. So main can PULL a fresh token
@@ -978,18 +973,10 @@ export type OmiBridgeApi = {
   rewindDayBounds: () => Promise<{ min: number; max: number } | null>
   /** Total captured frames, all time — a COUNT(*), not a row fetch. */
   rewindFrameCount: () => Promise<number>
-  /** Resolve one local frame for a JIT evidence deep link. */
-  rewindFrameById: (id: number) => Promise<RewindFrame | null>
-  /** Main-process focus/navigation to the exact Rewind frame. */
-  rewindFocusFrame: (id: number) => Promise<{
-    ok: boolean
-    state: 'available' | 'unavailable' | 'pruned'
-  }>
   /** Fires (no payload) each time a frame is actually stored, so a live view of
    *  the frame count (the Hub's "Screenshots" stat) can re-read `rewindFrameCount`
    *  instead of freezing at its mount-time value. */
   onRewindCaptured: (cb: () => void) => () => void
-  onRewindFocusFrame: (cb: (frameId: number) => void) => () => void
   /** Phase 1 of a Rewind search: KEYWORD (FTS5/BM25) results, immediately. Never
    *  waits on the network — semantic hits follow on `onRewindSearchResults`. */
   rewindSearch: (query: string) => Promise<RewindSearchGroup[]>
@@ -1046,19 +1033,12 @@ export type OmiBridgeApi = {
   relaunchApp: () => void
   insightGetSettings: () => Promise<InsightSettings>
   insightSetSettings: (patch: Partial<InsightSettings>) => Promise<InsightSettings>
-  proactivityNotificationRendered: (itemID: string) => void
-  proactivityNotificationFeedback: (itemID: string, action: 'thumbs_up' | 'thumbs_down') => void
-  proactivityNotificationPending: () => Promise<InsightPayload | null>
-  onProactivityNavigate: (callback: (target: { kind: string; id: string }) => void) => () => void
-  proactivityTargetRendered: (target: { kind: string; id: string }) => void
-  proactivityNotificationOpen: (itemID: string) => void
   insightDismiss: () => void
   /** Toast renderer → main: pause/resume the auto-dismiss while hovered. */
   insightHoverStart: () => void
   insightHoverEnd: () => void
   /** Settings → main: deliver an example insight (a test). */
   insightTest: () => void
-  /** Explicit JIT feedback; silence is never interpreted as feedback. */
 
   /** Toast renderer subscribes to receive the payload to render. */
   onInsightShow: (cb: (p: InsightPayload) => void) => () => void
@@ -1137,6 +1117,9 @@ export type OmiBridgeApi = {
   onDeepgramSignUpdate: (cb: (result: TranslationResult) => void) => () => void
   signLanguageSetEnabled: (enabled: boolean) => void
   signLanguageGetEnabled: () => Promise<boolean>
+  /** Fires in every window when the sign-language toggle changes. Returns an
+   *  unsubscribe fn. */
+  onSignLanguageEnabledChanged: (cb: (enabled: boolean) => void) => () => void
   // --- Bar chat bridge (main-window side; the bar is a viewport, INV-CHAT-1) ---
   /** The bar sent a message — the main window's ChatBridgeHost drives the ONE
    *  chat.send() (with fromVoice). Main-window renderer only. */
@@ -1288,10 +1271,6 @@ export type OmiBridgeApi = {
   mainChatCancel: (runId: string) => Promise<boolean>
   /** Subscribe to streaming main-chat events. Returns an unsubscribe function. */
   onMainChatEvent: (cb: (event: MainChatEvent) => void) => () => void
-  /** Report the renderer-visible chat/session selected by the user. This is
-   * independent of sending so proactive JIT artifacts can retain the exact
-   * deletion key for their owning surface. Optional for older preload builds. */
-  setJitRendererConversationKey?: (key: string | null) => Promise<boolean>
   // --- shared-thread agent cards (B4, INV-CHAT-1) ---
   /** The durable spawn/completion cards for a main_chat thread, oldest-first. Read
    *  on chat load so a completion that landed while the window was closed still
@@ -2205,8 +2184,6 @@ export type AssistantSettingsView = {
 }
 
 export type InsightPayload = {
-  /** Main-owned v2 identity; renderer sends only this ID back, never a destination. */
-  proactivityItemID?: string
   headline: string // <= 5 words
   advice: string // 1-2 sentences, <= ~100 chars
   reasoning: string
@@ -2226,24 +2203,40 @@ export type InsightNotificationStyle = 'omi' | 'native'
 // three sets mirror the macOS reference implementation; see src/main/ipc/db.ts
 // for the tables and readers/writers.
 
-// Local history of the daily-synthesized AI User Profile. The backend is the
-// source of truth; local rows exist so the stage-2 consolidation can read up to
-// 5 past profiles.
-export type AiUserProfileRecord = {
-  id: number
+// The backend-owned AI User Profile (users/{uid}.ai_user_profile), as read from
+// GET /v1/users/ai-profile. There is no local history: the backend keeps one
+// current profile and regenerates it itself. Local mirror of the API shape until
+// omiApi.generated.ts carries `source` / `refreshed_at`.
+export type AiUserProfileSource = 'backend' | 'user_edit' | 'exploration' | 'client'
+
+export type AiUserProfile = {
   profileText: string
-  dataSourcesUsed: string[] // parsed from the stored JSON array (never null)
-  generatedAt: number // epoch ms
-  backendSynced: boolean
+  /** When this text was produced (epoch ms), or null when the backend omits it. */
+  generatedAt: number | null
+  /** Item count the backend fed to synthesis. */
+  dataSourcesUsed: number
+  source: AiUserProfileSource | null
+  /** When the backend last generated it (epoch ms), or null. */
+  refreshedAt: number | null
 }
 
-// Insert input: id is assigned by SQLite; backendSynced defaults to false.
-export type AiUserProfileInput = {
-  profileText: string
-  dataSourcesUsed?: string[]
-  generatedAt: number
-  backendSynced?: boolean
-}
+/** Failure classes the profile IPCs report. The renderer turns each into its own
+ *  plain-English line (never a raw backend body). */
+export type AiProfileErrorCode =
+  | 'not_signed_in'
+  | 'usage_exhausted' // 402
+  | 'in_progress' // 409
+  | 'insufficient_data' // 422
+  | 'synthesis_failed' // 502
+  | 'rate_limited' // 429
+  | 'auth_expired' // 401/403
+  | 'invalid_edit' // empty or over the 10,000-char cap (checked before sending)
+  | 'network'
+  | 'unknown'
+
+/** IPC result envelope. Errors travel as data: an Electron invoke rejection only
+ *  carries a wrapped message string, which is a poor channel for a status code. */
+export type AiProfileResult<T> = { ok: true; value: T } | { ok: false; code: AiProfileErrorCode }
 
 export type FocusSessionStatus = 'focused' | 'distracted'
 

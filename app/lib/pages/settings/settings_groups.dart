@@ -7,16 +7,20 @@ import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:provider/provider.dart';
 
+import 'package:omi/pages/activity/activity_settings_row.dart';
 import 'package:omi/pages/phone_calls/phone_calls_feature.dart';
 import 'package:omi/backend/preferences.dart';
 import 'package:omi/models/stt_provider.dart';
 import 'package:omi/pages/settings/data_export.dart';
 import 'package:omi/pages/settings/settings_destinations.dart';
 import 'package:omi/pages/settings/settings_search_index.dart';
+import 'package:omi/providers/auth_provider.dart';
 import 'package:omi/providers/capture_provider.dart';
 import 'package:omi/providers/appearance_provider.dart';
 import 'package:omi/providers/device_provider.dart';
+import 'package:omi/services/telemetry/chunk_diagnostics.dart';
 import 'package:omi/ui/ui.dart';
+import 'package:omi/utils/analytics/analytics_manager.dart';
 import 'package:omi/utils/l10n_extensions.dart';
 import 'package:omi/utils/platform/platform_service.dart';
 
@@ -100,7 +104,7 @@ mixin _GroupRows<T extends StatefulWidget> on State<T> {
 // -----------------------------------------------------------------------------------------------
 // Device
 
-/// Device: the connected device's settings (only while connected), Offline Sync and Phone Calls.
+/// Device: the device's settings, Offline Sync and Phone Calls.
 class DeviceGroupPage extends StatefulWidget {
   const DeviceGroupPage({super.key});
 
@@ -113,13 +117,18 @@ class _DeviceGroupPageState extends State<DeviceGroupPage> with _GroupRows {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final deviceConnected = context.select<DeviceProvider, bool>((p) => p.isConnected);
+    // The Device Settings page also serves remembered-but-disconnected devices (its Diagnostics
+    // row reads per-device native history that survives a drop, and the persisted pairing exists
+    // before the provider hydrates it on the connect path), so keep the destination while the
+    // app remembers any device instead of only while the link is up.
+    final rememberedDevice = context.select<DeviceProvider, bool>((p) => p.hasRememberedDevice);
     return _GroupPage(
       pageKey: 'settings_page_device',
       title: l10n.device,
       children: [
         OmiSettingsGroup(
           children: [
-            if (deviceConnected)
+            if (deviceConnected || rememberedDevice)
               row(SettingsDestination.device, icon: FontAwesomeIcons.bluetooth, title: l10n.deviceSettings),
             row(SettingsDestination.offlineSync, icon: FontAwesomeIcons.solidCloud, title: l10n.offlineSync),
             if (PhoneCallsFeature.visible)
@@ -169,20 +178,12 @@ class _RecordingGroupPageState extends State<RecordingGroupPage> with _GroupRows
     if (accepted && mounted) setState(() {});
   }
 
-  Future<void> _setTranscribeLater(bool value) async {
-    final accepted = await context.read<CaptureProvider>().setBatchMode(value);
-    if (!mounted) return;
-    if (!accepted) OmiFeedback.error(context, context.l10n.transcribeLaterNote);
-    setState(() {});
-  }
-
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final captureProvider = context.watch<CaptureProvider>();
     final backgroundEnabled = _prefs.backgroundModeEnabled;
     final canEnableBackground = captureProvider.hasNativeBackgroundStreamRoute;
-    final batchStorageFull = _prefs.getBool('batchStorageFull');
 
     return _GroupPage(
       pageKey: 'settings_page_recording',
@@ -225,21 +226,12 @@ class _RecordingGroupPageState extends State<RecordingGroupPage> with _GroupRows
             ),
           ],
         ),
-        const SizedBox(height: OmiSpacing.xl),
-
-        // Capture modes: two-state settings, so inline switches that apply immediately.
-        OmiSectionHeader(l10n.recording, trailing: SettingsTag(l10n.beta, OmiColors.warning)),
-        OmiSettingsGroup(
-          children: [
-            OmiSettingsRow.toggle(
-              key: const ValueKey('settings_row_transcribeLater'),
-              leading: const FaIcon(FontAwesomeIcons.floppyDisk),
-              title: l10n.transcribeLaterTitle,
-              subtitle: batchStorageFull ? l10n.transcribeLaterStorageFull : l10n.transcribeLaterDescription,
-              value: _prefs.batchModeEnabled,
-              onChanged: _setTranscribeLater,
-            ),
-            if (PlatformService.isAndroid)
+        // Background Mode is Android only. Transcribe Later is retired (SCA-4440): audio always uploads.
+        if (PlatformService.isAndroid) ...[
+          const SizedBox(height: OmiSpacing.xl),
+          OmiSectionHeader(l10n.recording, trailing: SettingsTag(l10n.beta, OmiColors.warning)),
+          OmiSettingsGroup(
+            children: [
               OmiSettingsRow.toggle(
                 key: const ValueKey('settings_row_backgroundMode'),
                 leading: const FaIcon(FontAwesomeIcons.towerBroadcast),
@@ -250,8 +242,9 @@ class _RecordingGroupPageState extends State<RecordingGroupPage> with _GroupRows
                 value: backgroundEnabled,
                 onChanged: (backgroundEnabled || canEnableBackground) ? _setBackgroundMode : null,
               ),
-          ],
-        ),
+            ],
+          ),
+        ],
       ],
     );
   }
@@ -305,6 +298,7 @@ class _NotificationsDisplayGroupPageState extends State<NotificationsDisplayGrou
       children: [
         OmiSettingsGroup(
           children: [
+            const ActivitySettingsRow(),
             row(SettingsDestination.notifications, icon: FontAwesomeIcons.solidBell, title: l10n.notifications),
             row(SettingsDestination.conversationDisplay, icon: FontAwesomeIcons.list, title: l10n.conversationDisplay),
             OmiSettingsRow(
@@ -333,9 +327,24 @@ class PrivacyDataGroupPage extends StatefulWidget {
 }
 
 class _PrivacyDataGroupPageState extends State<PrivacyDataGroupPage> with _GroupRows {
+  Future<void> _setRecordingReportsEnabled(String uid, bool enabled) async {
+    final saved = await ChunkDiagnostics.instance.setEnabled(uid, enabled);
+    if (!mounted) return;
+    if (!saved) {
+      OmiFeedback.error(context, context.l10n.somethingWentWrong,
+          actionLabel: context.l10n.tryAgain, onAction: () => _setRecordingReportsEnabled(uid, enabled));
+    }
+    setState(() {});
+  }
+
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
+    final uid = context.select<AuthenticationProvider?, String?>((auth) {
+      if (auth == null || auth.requiresReauthentication) return null;
+      final user = auth.user;
+      return user == null || user.isAnonymous ? null : user.uid;
+    });
     return _GroupPage(
       pageKey: 'settings_page_privacy',
       title: l10n.dataAndPrivacy,
@@ -343,6 +352,18 @@ class _PrivacyDataGroupPageState extends State<PrivacyDataGroupPage> with _Group
         OmiSettingsGroup(
           children: [
             row(SettingsDestination.dataPrivacy, icon: FontAwesomeIcons.shield, title: l10n.dataProtection),
+            if (uid != null && [TargetPlatform.iOS, TargetPlatform.android].contains(Theme.of(context).platform))
+              ValueListenableBuilder<bool>(
+                valueListenable: AnalyticsManager.trackingConsent,
+                builder: (context, analyticsEnabled, _) => OmiSettingsRow.toggle(
+                  key: const ValueKey('recording_reliability_reports'),
+                  leading: const FaIcon(FontAwesomeIcons.stethoscope),
+                  title: l10n.chunkTimelineSharing,
+                  subtitle: l10n.chunkTimelineSharingDescription,
+                  value: ChunkDiagnostics.instance.sharingEnabled(uid),
+                  onChanged: analyticsEnabled ? (enabled) => _setRecordingReportsEnabled(uid, enabled) : null,
+                ),
+              ),
             ValueListenableBuilder<bool>(
               valueListenable: DataExport.exportInProgress,
               builder: (context, exporting, _) => OmiSettingsRow(

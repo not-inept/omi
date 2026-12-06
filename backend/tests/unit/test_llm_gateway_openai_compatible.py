@@ -16,7 +16,6 @@ from llm_gateway.gateway.credentials import build_omi_managed_credential_context
 from llm_gateway.gateway import executor as gateway_executor
 from llm_gateway.gateway.executor import ProviderRegistry, provider_request_for
 from llm_gateway.gateway.providers import FakeChatCompletionProvider, ProviderFailure
-from llm_gateway.gateway.request_context import jit_budget_headers_for
 from llm_gateway.gateway.resolver import resolve_chat_completion_route
 from llm_gateway.gateway.schemas import FailureClass, ProviderRef, ProviderRejection
 from llm_gateway.main import app
@@ -98,45 +97,6 @@ def test_chat_completions_success_uses_lane_model_and_hides_route_metadata(monke
     assert 'temperature' not in provider.calls[0].request
     assert provider.calls[0].request['max_completion_tokens'] == 64
     assert 'metadata' not in provider.calls[0].request
-
-
-def test_jit_budget_header_parser_is_absent_for_normal_chat_and_bounded_for_qa(monkeypatch):
-    monkeypatch.setenv('OMI_JIT_PROACTIVITY_BUDGET_CONTRACT', 'jit-cloud-qa-v1')
-    normal_request = Request({'type': 'http', 'headers': []})
-    assert jit_budget_headers_for(normal_request) is None
-
-    headers = [
-        (b'x-omi-jit-contract-version', b'jit-cloud-qa-v1'),
-        (b'x-omi-jit-run-id', b'jit-run-1'),
-        (b'x-omi-jit-max-attempts', b'3'),
-        (b'x-omi-jit-max-output-tokens', b'2048'),
-        (b'x-omi-jit-max-input-tokens', b'32768'),
-        (b'x-omi-jit-max-spend-micro-usd', b'50000'),
-    ]
-    qa_request = Request({'type': 'http', 'headers': headers})
-    parsed = jit_budget_headers_for(qa_request)
-    assert parsed is not None
-    assert parsed.run_id == 'jit-run-1'
-    assert parsed.max_spend_micro_usd == 50_000
-
-
-def test_jit_budget_header_parser_fails_closed_when_gateway_capability_is_off(monkeypatch):
-    monkeypatch.delenv('OMI_JIT_PROACTIVITY_BUDGET_CONTRACT', raising=False)
-    request = Request(
-        {
-            'type': 'http',
-            'headers': [
-                (b'x-omi-jit-contract-version', b'jit-cloud-qa-v1'),
-                (b'x-omi-jit-run-id', b'jit-run-1'),
-                (b'x-omi-jit-max-attempts', b'3'),
-                (b'x-omi-jit-max-output-tokens', b'2048'),
-                (b'x-omi-jit-max-input-tokens', b'32768'),
-                (b'x-omi-jit-max-spend-micro-usd', b'50000'),
-            ],
-        }
-    )
-    with pytest.raises(ValueError, match='capability is unavailable'):
-        jit_budget_headers_for(request)
 
 
 @pytest.mark.parametrize(
@@ -384,7 +344,9 @@ def test_chat_completions_uses_forwarded_byok_credentials(monkeypatch):
     assert provider.calls[0].credential_mode == 'byok'
 
 
-def test_image_generation_records_gateway_attempt(monkeypatch):
+def test_image_generation_records_gateway_attempt(monkeypatch, caplog):
+    caplog.set_level("INFO", logger="llm_gateway.gateway.metrics")
+
     class FakeImageClient:
         async def post(self, *_args, **_kwargs):
             return httpx.Response(200, json={'created': 1, 'data': [{'url': 'https://example.invalid/image'}]})
@@ -412,6 +374,168 @@ def test_image_generation_records_gateway_attempt(monkeypatch):
     assert trace.attempts[0].usage is not None
     assert trace.attempts[0].usage.unit_type == 'images'
     assert trace.attempts[0].usage.image_count == 2
+
+    terminal = [r.message for r in caplog.records if 'llm_gateway_terminal' in r.message]
+    assert len(terminal) == 1
+    assert 'surface=openai_images_generations' in terminal[0]
+    assert 'outcome=success error_class=none' in terminal[0]
+    assert 'rejection_reason=none upstream_http_status=200' in terminal[0]
+    assert 'upstream_error=' not in terminal[0]
+
+
+@pytest.mark.parametrize(
+    'provider_response,gateway_status,error_class,reason,error_fields',
+    [
+        (
+            httpx.Response(
+                400,
+                json={
+                    'error': {
+                        'type': 'invalid_request_error',
+                        'code': 'unknown_parameter',
+                        'param': 'size',
+                        'message': 'private app description',
+                        'user': 'private user identifier',
+                    }
+                },
+            ),
+            400,
+            'provider_http_400',
+            'unknown_parameter',
+            {'type': 'invalid_request_error', 'code': 'unknown_parameter', 'param': 'size'},
+        ),
+        (
+            httpx.Response(
+                400,
+                json={
+                    'error': {
+                        'type': 'invalid_request_error',
+                        'message': 'Your organization must be verified: private user identifier',
+                    }
+                },
+            ),
+            400,
+            'provider_http_400',
+            'organization_verification_required',
+            {'type': 'invalid_request_error', 'message': 'organization_verification_required'},
+        ),
+        (
+            httpx.Response(
+                500,
+                json={
+                    'error': {
+                        'type': 'server_error',
+                        'code': ['private user identifier'],
+                        'param': 'private app description',
+                    }
+                },
+            ),
+            502,
+            'provider_http_500',
+            'server_error',
+            {'type': 'server_error'},
+        ),
+        (
+            httpx.Response(
+                429,
+                headers={'Retry-After': '17'},
+                json={'error': {'type': 'rate_limit_error', 'code': 'rate_limit_exceeded'}},
+            ),
+            429,
+            'provider_http_429',
+            'rate_limit_exceeded',
+            {'type': 'rate_limit_error', 'code': 'rate_limit_exceeded'},
+        ),
+        (
+            httpx.Response(
+                429, headers={'Retry-After': 'Wed, 02 Dec 2026 00:00:00 GMT'}, text='private app description'
+            ),
+            429,
+            'transport_or_invalid_response',
+            'unknown',
+            {},
+        ),
+        (
+            httpx.Response(400, text='private app description'),
+            502,
+            'transport_or_invalid_response',
+            'unknown',
+            {},
+        ),
+    ],
+)
+def test_image_generation_records_safe_rejections(
+    monkeypatch,
+    caplog,
+    provider_response,
+    gateway_status,
+    error_class,
+    reason,
+    error_fields,
+):
+    class FakeImageClient:
+        async def post(self, url, *, headers, json):
+            assert url == 'https://api.openai.com/v1/images/generations'
+            assert headers['Authorization'] == 'Bearer synthetic-provider-key'
+            assert json['prompt'] == 'private prompt'
+            return provider_response
+
+    monkeypatch.setenv('LLM_GATEWAY_SERVICE_TOKEN', 'shared-secret')
+    monkeypatch.setenv('OPENAI_API_KEY', 'synthetic-provider-key')
+    traces = []
+    monkeypatch.setattr(openai_compatible, '_get_image_generation_client', FakeImageClient)
+    monkeypatch.setattr(openai_compatible, 'schedule_attempt_trace', lambda _context, trace: traces.append(trace))
+    caplog.set_level('INFO', logger='llm_gateway.main')
+
+    response = TestClient(app).post(
+        '/v1/images/generations',
+        headers={**auth_headers(), 'X-Omi-User-Uid': 'private user identifier'},
+        json={'model': 'gpt-image-1', 'prompt': 'private prompt'},
+    )
+
+    assert response.status_code == gateway_status
+    assert response.headers.get('Retry-After') == provider_response.headers.get('Retry-After')
+    assert len(traces) == 1
+    [attempt] = traces[0].attempts
+    assert attempt.error_class == error_class
+    assert attempt.usage_status == UsageStatus.INDETERMINATE
+    [terminal] = [r.message for r in caplog.records if 'llm_gateway_terminal' in r.message]
+    [access] = [r.message for r in caplog.records if 'llm_gateway_access' in r.message]
+    request_id = response.headers['x-omi-request-id']
+    assert f'request_id={request_id} surface=openai_images_generations' in terminal
+    assert f'outcome=error error_class={error_class}' in terminal
+    assert f'rejection_reason={reason} upstream_http_status={provider_response.status_code}' in terminal
+    assert json.loads(terminal.split('upstream_error=', 1)[1]) == error_fields
+    assert f'request_id={request_id} method=POST path=/v1/images/generations status={gateway_status}' in access
+    assert 'private prompt' not in caplog.text
+    assert 'private app description' not in caplog.text
+    assert 'private user identifier' not in caplog.text
+
+
+def test_image_generation_reports_unconfigured_provider(monkeypatch, caplog):
+    monkeypatch.setenv('LLM_GATEWAY_SERVICE_TOKEN', 'shared-secret')
+    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
+    traces = []
+    monkeypatch.setattr(openai_compatible, 'schedule_attempt_trace', lambda _context, trace: traces.append(trace))
+
+    def unexpected_provider():
+        pytest.fail('missing credentials must stop before dispatch')
+
+    monkeypatch.setattr(openai_compatible, '_get_image_generation_client', unexpected_provider)
+    response = TestClient(app).post(
+        '/v1/images/generations',
+        headers=auth_headers(),
+        json={'model': 'gpt-image-1', 'prompt': 'private prompt'},
+    )
+
+    assert response.status_code == 503
+    assert response.json()['error']['code'] == 'invalid_config'
+    assert 'Retry-After' not in response.headers
+    [trace] = traces
+    [attempt] = trace.attempts
+    assert attempt.error_class == 'invalid_config'
+    assert 'outcome=error error_class=invalid_config' in caplog.text
+    assert 'upstream_http_status=none' in caplog.text
 
 
 def test_image_generation_normalizes_auto_defaults_for_estimated_accounting(monkeypatch):
@@ -467,6 +591,7 @@ def test_chat_completions_forwards_action_item_extraction_strict_schema(monkeypa
     action_item_schema = forwarded_schema['$defs']['ExtractedActionItem']
     assert action_item_schema['additionalProperties'] is False
     assert action_item_schema['required'] == [
+        'reminder_intent',
         'description',
         'due_at',
         'capture_kind',
@@ -481,6 +606,7 @@ def test_chat_completions_forwards_action_item_extraction_strict_schema(monkeypa
         'target_task_id',
         'source_segment_ids',
     ]
+    assert {'type': 'null'} in action_item_schema['properties']['reminder_intent']['anyOf']
     assert 'default' not in action_item_schema['properties']['due_at']
 
 
@@ -899,7 +1025,7 @@ async def test_streaming_successful_fallback_is_classified_as_actual_fallback(mo
 
 
 @pytest.mark.asyncio
-async def test_non_jit_stream_returns_provider_chunks_byte_for_byte():
+async def test_normal_stream_returns_provider_chunks_byte_for_byte():
     raw_chunks = [b'data: hello\r', b'\n\r\ndata: [DONE]\r\n\r\n']
 
     async def remaining_stream():
@@ -989,22 +1115,3 @@ def valid_request(**overrides):
     }
     request.update(overrides)
     return request
-
-
-@pytest.mark.parametrize('stream', [False, True])
-def test_retired_jit_headers_never_dispatch_paid_provider(monkeypatch, stream):
-    monkeypatch.setenv('LLM_GATEWAY_SERVICE_TOKEN', 'shared-secret')
-    provider = FakeChatCompletionProvider()
-    app.dependency_overrides[dependencies.get_gateway_config] = _streaming_enabled_gateway_config
-    app.dependency_overrides[dependencies.get_provider_registry] = lambda: ProviderRegistry({'openai': provider})
-    try:
-        response = TestClient(app).post(
-            '/v1/chat/completions',
-            json=valid_request(stream=stream),
-            headers={**auth_headers(), 'x-omi-jit-run-id': 'retired-run'},
-        )
-        assert response.status_code == 410
-        assert response.json()['error']['code'] == 'feature_retired'
-        assert provider.calls == []
-    finally:
-        app.dependency_overrides.clear()

@@ -1,17 +1,37 @@
+import 'package:clock/clock.dart';
+import 'package:omi/utils/local_day_rollover.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'package:provider/provider.dart';
+
+import 'package:omi/backend/http/api/conversations.dart' show ReprocessResult;
 import 'package:omi/backend/http/api/review.dart' as review_api;
 import 'package:omi/backend/http/api/users.dart';
 import 'package:omi/backend/http/api_result.dart';
 import 'package:omi/backend/schema/daily_summary.dart';
+import 'package:omi/backend/schema/conversation.dart';
 import 'package:omi/backend/schema/review.dart';
 import 'package:omi/pages/activity/activity_seen.dart';
+import 'package:omi/pages/activity/needs_attention_section.dart';
+import 'package:omi/pages/activity/on_this_phone_section.dart';
+import 'package:omi/pages/activity/past_processing_section.dart';
+import 'package:omi/pages/held_audio/processing_backlog_view.dart';
+import 'package:omi/providers/conversation_provider.dart';
+import 'package:omi/providers/conversations_v3_provider.dart';
+import 'package:omi/providers/episode_provider.dart';
+import 'package:omi/providers/local_recordings_provider.dart';
+import 'package:omi/pages/conversations/widgets/capture_continuity_dogfood_banner.dart';
+import 'package:omi/pages/on_device/on_device_queue_banner.dart';
 import 'package:omi/pages/home/widgets/home_daily_recaps.dart';
 import 'package:omi/pages/review/recent_changes_page.dart';
 import 'package:omi/pages/review/review_page.dart';
 import 'package:omi/pages/settings/daily_summary_detail_page.dart';
+import 'package:omi/providers/sync_provider.dart';
+import 'package:omi/providers/usage_provider.dart';
+import 'package:omi/services/capture/capture_wedge_monitor.dart';
+import 'package:omi/services/pending_work/pending_work_store.dart';
 import 'package:omi/services/recap_events.dart';
 import 'package:omi/ui/ui.dart';
 import 'package:omi/utils/l10n_extensions.dart';
@@ -20,17 +40,38 @@ import 'package:omi/utils/other/temp.dart';
 Future<({List<DailySummary> items, bool ok})> _loadActivityRecaps() => getDailySummaries(limit: 7, offset: 0);
 
 /// What Omi did for the user, newest first: daily recaps and the changes it made on its own, each
-/// with a way back to the full record. Questions stay in Review; this page asks for nothing.
+/// with a way back to the full record. Review questions stay in Review.
 ///
 /// Opening or leaving the page marks everything seen. A dot marks what arrived since the last visit,
-/// and only for the delight items that light Home's bell.
+/// and only for the delight items that light the Activity row.
+///
+/// Work that could not finish sits above the feed in a Needs attention section; showing it marks it
+/// seen on every device. Recordings kept only on this phone (waiting to be transcribed, or that
+/// could not be sent) follow in On this phone. The server's waiting recordings have their own
+/// processing choice once the plan has room.
 class ActivityPage extends StatefulWidget {
-  const ActivityPage({super.key, this.loadRecaps, this.loadChanges, this.seen, this.probeDreamReport});
+  const ActivityPage({
+    super.key,
+    this.loadRecaps,
+    this.loadChanges,
+    this.seen,
+    this.probeDreamReport,
+    this.pendingWork,
+    this.captureWedgeMonitor,
+    this.reprocessConversation,
+  });
 
   final RecentRecapsLoader? loadRecaps;
   final ReviewChangesLoader? loadChanges;
   final ActivitySeen? seen;
   final Future<bool> Function()? probeDreamReport;
+
+  /// Injectable for tests; defaults to [PendingWorkStore.instance].
+  final PendingWorkStore? pendingWork;
+  final Future<ReprocessResult> Function(String id)? reprocessConversation;
+
+  /// Injectable for tests and visual audits; defaults to [CaptureWedgeMonitor.instance].
+  final CaptureWedgeMonitor? captureWedgeMonitor;
 
   @override
   State<ActivityPage> createState() => _ActivityPageState();
@@ -53,6 +94,8 @@ class _ChangeItem extends _ActivityItem {
 
 class _ActivityPageState extends State<ActivityPage> with WidgetsBindingObserver {
   late final ActivitySeen _seen = widget.seen ?? ActivitySeen.instance;
+  late final PendingWorkStore _pendingWork = widget.pendingWork ?? PendingWorkStore.instance;
+  late final CaptureWedgeMonitor _captureMonitor = widget.captureWedgeMonitor ?? CaptureWedgeMonitor.instance;
 
   /// The last visit before this one: items newer than it get a dot.
   late final int _previousVisitMs;
@@ -73,26 +116,55 @@ class _ActivityPageState extends State<ActivityPage> with WidgetsBindingObserver
   /// Null until a recap load succeeds: a failed load must not clear a bell the user never saw.
   DateTime? _shownThrough;
   StreamSubscription<void>? _arrivals;
+  LocalDayRollover? _dayRollover;
+
+  void _scheduleDayRollover() {
+    _dayRollover?.cancel();
+    _dayRollover = LocalDayRollover(() {
+      if (mounted) setState(() {});
+    });
+  }
+
+  /// Rebuild when capture attention arrives or leaves: an empty feed otherwise
+  /// commits the build to the empty-state branch, where nothing listens to the
+  /// monitor, and a capture problem that begins while the reader stays on the
+  /// page would light the bell without ever showing its row.
+  void _onCaptureAttentionChanged() {
+    if (mounted) setState(() {});
+  }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _previousVisitMs = _seen.seenAtMs;
+    _captureMonitor.addListener(_onCaptureAttentionChanged);
+    _pendingWork.addListener(_onCaptureAttentionChanged);
+    _scheduleDayRollover();
     // A daily-summary notification while Activity is on screen shows here, not only on Home.
     _arrivals = recapArrivals.listen((_) => _refresh());
     _refresh();
+    // On this phone reads the recordings ledger: make it current for this visit.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(context.read<LocalRecordingsProvider?>()?.refresh());
+    });
   }
 
   /// A recap made while the app was in the background shows here on return, not just on Home.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _refresh();
+    if (state == AppLifecycleState.resumed) {
+      _scheduleDayRollover();
+      _refresh();
+    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _captureMonitor.removeListener(_onCaptureAttentionChanged);
+    _pendingWork.removeListener(_onCaptureAttentionChanged);
+    _dayRollover?.cancel();
     _arrivals?.cancel();
     final shown = _shownThrough;
     if (shown != null) _seen.markSeen(through: shown);
@@ -112,12 +184,15 @@ class _ActivityPageState extends State<ActivityPage> with WidgetsBindingObserver
       _loading = _items.isEmpty;
       _failed = false;
     });
-    final startedAt = DateTime.now();
+    final startedAt = clock.now();
     final results = await Future.wait<Object>([
       (widget.loadRecaps ?? _loadActivityRecaps)(),
       (widget.loadChanges ?? review_api.getReviewChanges)(),
+      _pendingWork.refresh().then((_) => true),
     ]);
     if (!mounted || generation != _generation) return;
+    // The section is on screen now: its items stop lighting the bell here and on the Mac.
+    unawaited(_pendingWork.markSeen());
     final loaded = results[0] as ({List<DailySummary> items, bool ok});
     // A refresh that started before a deletion may still return the deleted recap.
     final recaps = (items: loaded.items.where((r) => !_deletedIds.contains(r.id)).toList(), ok: loaded.ok);
@@ -152,6 +227,16 @@ class _ActivityPageState extends State<ActivityPage> with WidgetsBindingObserver
       _failed = anyFailed && _items.isEmpty;
       _partial = anyFailed && _items.isNotEmpty;
     });
+  }
+
+  Future<void> _refreshManually() async {
+    final conversations = context.read<ConversationProvider?>();
+    final recordings = context.read<LocalRecordingsProvider?>();
+    await Future.wait<void>([
+      _refresh(),
+      if (conversations != null) conversations.forceRefreshConversations(reconcileHeldRecordings: true),
+      if (recordings != null) recordings.refresh(),
+    ]);
   }
 
   void _rebuildItems() {
@@ -190,15 +275,62 @@ class _ActivityPageState extends State<ActivityPage> with WidgetsBindingObserver
   @override
   Widget build(BuildContext context) {
     final l = context.l10n;
+    final provider = context.watch<ConversationProvider?>();
+    // V3 Home can receive a terminal result in either the v3 or legacy projection.
+    final v3 = context.select<ConversationsV3Provider?, bool>((p) => p?.v3 ?? false);
+    final search = provider?.searchedConversations ?? const <ServerConversation>[];
+    final failures = failedActivityConversations(
+      pending: _pendingWork.pendingForActivity,
+      conversations: [
+        ...search,
+        ...?provider?.processingConversations,
+        ...?provider?.conversations,
+      ],
+      episodes: context.watch<EpisodeProvider?>()?.homeEpisodes ?? const [],
+      attentionIds: _pendingWork.attentionConversationIds,
+      includeFailures: _pendingWork.homeProcessingToday || v3,
+    );
+    // Seen once a frame has drawn their rows: not under the loading spinner, which would clear the
+    // bell's dot for failures the reader never saw.
+    if (failures.isNotEmpty && !_loading) {
+      final ids = [for (final c in failures) c.id];
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && (ModalRoute.of(context)?.isCurrent ?? true)) _pendingWork.markFailedConversationsSeen(ids);
+      });
+    }
+    final attention = NeedsAttentionSection(
+        store: _pendingWork,
+        captureMonitor: _captureMonitor,
+        failedConversations: failures,
+        reprocess: widget.reprocessConversation);
+    final processingCandidates = <ServerConversation>[
+      ...search.where((conversation) => conversation.isAdmittedForTranscription),
+      ...?provider?.processingConversations,
+      ...?provider?.conversations,
+    ];
+    final processing = pastProcessingConversations(
+      pending: _pendingWork.homeProcessingToday ? _pendingWork.pendingForActivity : const [],
+      episodes:
+          _pendingWork.homeProcessingToday ? context.watch<EpisodeProvider?>()?.homeEpisodes ?? const [] : const [],
+      conversations: _pendingWork.homeProcessingToday
+          ? processingCandidates
+          : processingCandidates.where((conversation) => conversation.isAdmittedForTranscription),
+      attentionIds: _pendingWork.attentionConversationIds,
+    );
+    final hasWaitingRecordings = context.select<UsageProvider?, bool>(ProcessingBacklogChoiceCard.hasContent);
+    final hasAttention = hasWaitingRecordings ||
+        processing.isNotEmpty ||
+        NeedsAttentionSection.hasContent(_pendingWork, context.watch<SyncProvider?>(), _captureMonitor, failures) ||
+        OnThisPhoneSection.hasContent(context.watch<LocalRecordingsProvider?>());
     final Widget body;
     if (_loading) {
       body = const OmiLoadingState();
-    } else if (_failed) {
-      body = OmiErrorState(message: l.activityLoadFailed, onRetry: _refresh);
-    } else if (_items.isEmpty) {
+    } else if (_failed && !hasAttention) {
+      body = OmiErrorState(message: l.activityLoadFailed, onRetry: _refreshManually);
+    } else if (_items.isEmpty && !hasAttention) {
       // Still pullable: a recap that lands while the page is open is one pull away.
       body = RefreshIndicator(
-        onRefresh: _refresh,
+        onRefresh: _refreshManually,
         color: OmiColors.onAccent,
         backgroundColor: OmiColors.accent,
         child: LayoutBuilder(
@@ -219,6 +351,25 @@ class _ActivityPageState extends State<ActivityPage> with WidgetsBindingObserver
       );
     } else {
       final dates = OmiDateFormat.of(context);
+      // The capture rows are on screen in this build (the failed/empty branches
+      // above never mount the section). Marking after the frame — not in the
+      // load path — keeps the bell lit when a failed load would have hidden
+      // rows the user never saw, and covers attention that arrives while the
+      // page is already open. Only the episodes this build included count as
+      // seen: an incident declared after the build stays unseen until a frame
+      // shows its row, so a stale callback cannot extinguish the bell first.
+      final builtThrough = <DateTime>[
+        if (_captureMonitor.storageAtRisk != null) _captureMonitor.storageAtRisk!.engagedAt,
+        if (_captureMonitor.uploadStall != null) _captureMonitor.uploadStall!.since,
+        if (_captureMonitor.acuteEpisode != null) _captureMonitor.acuteEpisode!.declaredAt,
+      ].fold<DateTime?>(null, (a, b) => a == null || b.isAfter(a) ? b : a);
+      // A build with no capture rows shows nothing to mark seen; advancing the
+      // timestamp then would be the stale-callback bug this snapshot prevents.
+      if (builtThrough != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _captureMonitor.markCaptureAttentionSeen(through: builtThrough);
+        });
+      }
       final groups = <(String, List<_ActivityItem>)>[];
       for (final item in _items) {
         final header = dates.dayHeader(item.at);
@@ -226,7 +377,7 @@ class _ActivityPageState extends State<ActivityPage> with WidgetsBindingObserver
         groups.last.$2.add(item);
       }
       body = RefreshIndicator(
-        onRefresh: _refresh,
+        onRefresh: _refreshManually,
         color: OmiColors.onAccent,
         backgroundColor: OmiColors.accent,
         child: ListView(
@@ -234,11 +385,15 @@ class _ActivityPageState extends State<ActivityPage> with WidgetsBindingObserver
           physics: const AlwaysScrollableScrollPhysics(),
           padding: const EdgeInsets.fromLTRB(OmiSpacing.md, OmiSpacing.xs, OmiSpacing.md, OmiSpacing.xxl),
           children: [
-            if (_partial)
+            if (_partial || _failed)
               Padding(
                 padding: const EdgeInsets.only(bottom: OmiSpacing.xs),
-                child: OmiPartialNotice(message: l.activityLoadFailed, onRetry: _refresh),
+                child: OmiPartialNotice(message: l.activityLoadFailed, onRetry: _refreshManually),
               ),
+            attention,
+            if (hasWaitingRecordings) const ProcessingBacklogChoiceCard(),
+            const OnThisPhoneSection(),
+            PastProcessingSection(conversations: processing),
             for (final (header, items) in groups) ...[
               _DayHeader(label: header),
               _ActivityGroup(
@@ -285,7 +440,14 @@ class _ActivityPageState extends State<ActivityPage> with WidgetsBindingObserver
     }
     return Scaffold(
       appBar: AppBar(leading: const OmiBackButton(), title: Text(l.activity)),
-      body: body,
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const CaptureContinuityDogfoodBanner(),
+          const OnDeviceQueueBanner(),
+          Expanded(child: body),
+        ],
+      ),
     );
   }
 }

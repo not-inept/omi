@@ -1,4 +1,3 @@
-import json
 import re
 from datetime import datetime, timezone
 
@@ -13,7 +12,6 @@ import database.users as users_db
 import database.notifications as notification_db
 import database.goals as goals_db
 import database.apps as apps_db
-from database.redis_db import add_filter_category_item
 from database.auth import get_user_name
 from models.app import App
 from models.chat import Message, MessageSender, PageContext
@@ -25,6 +23,7 @@ from models.transcript_segment import TranscriptSegment
 from utils.llms.memory import get_prompt_memories
 from utils.llm.usage_tracker import track_usage, Features
 from utils.llm.temporal import MAX_EXTRACTED_DATE_LOOKAHEAD_DAYS, date_in_tz, normalize_extracted_dates
+from utils.model_text import DisplayClock, format_instant
 
 from .clients import get_llm
 from utils.llm.prompt_cache import with_cache_write_opt_out
@@ -203,7 +202,7 @@ def retrieve_context_dates_by_question(question: str, tz: str) -> List[datetime]
 
     If the <question> does not reference a date or a date range, respond with an empty list: []
 
-    Current date time in UTC: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}
+    Current date time in UTC: {format_instant(datetime.now(timezone.utc), DisplayClock.utc())}
 
     <question>
     {question}
@@ -399,7 +398,7 @@ def _get_qa_rag_prompt(
     </user_facts>
 
     <current_datetime_utc>
-        Current date time in UTC: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}
+        Current date time in UTC: {format_instant(datetime.now(timezone.utc), DisplayClock.utc())}
     </current_datetime_utc>
 
     <question_timezone>
@@ -478,20 +477,16 @@ def get_current_datetime_block(uid: str, tz: Optional[str] = None, location: Opt
     """
     if tz is None:
         tz = get_user_timezone(uid)
-    try:
-        current_datetime_user = datetime.now(ZoneInfo(tz))
-    except Exception:
-        current_datetime_user = datetime.now(timezone.utc)
-        tz = "UTC"
-    current_datetime_str = current_datetime_user.strftime('%Y-%m-%d %H:%M:%S')
-    current_datetime_iso = current_datetime_user.isoformat()
+    clock = DisplayClock.from_name(tz)  # falls back to labelled UTC for a missing or invalid zone
+    current_datetime_user, tz = datetime.now(clock.tz), clock.name
+    current_datetime_str = format_instant(current_datetime_user, clock)
+    current_datetime_iso = current_datetime_user.isoformat()  # self-describing: ISO-8601 with offset
     location_line = f"Current city-level location: {escape(location, quote=False)}\n" if location else ""
     return (
         "<current_datetime>\n"
         f"Current date time in {tz}: {current_datetime_str}\n"
         f"Current date time ISO format: {current_datetime_iso}\n"
-        "When describing events or using relative time words (morning, afternoon, evening, "
-        f"tonight), interpret timestamps and the user's language in {tz}.\n"
+        f"Tool timestamps are already converted and labelled with their zone; report them as written and do not convert them again. Transcript times like [+H:MM:SS] are elapsed offsets, not clock times. Relative time words (morning, afternoon, evening, tonight) are in {tz}.\n"
         f"{location_line}"
         "</current_datetime>"
     )
@@ -631,8 +626,8 @@ Keep these goals in mind when giving advice or suggestions.
             hard_scope = True
             window = " to ".join(part for part in [start_date.strip(), end_date.strip()] if part)
             scope_lines.append(
-                f"HARD SCOPE timeframe: {window}. Answer ONLY using conversations inside this window. "
-                "If the answer is outside it, say so."
+                f"HARD SCOPE timeframe: {window}. Answer ONLY using conversations and daily recaps inside this "
+                "window. If the answer is outside it, say so."
             )
         if not hard_scope:
             scope_lines.append("Keep this context in mind when answering their question.")
@@ -787,17 +782,21 @@ To maximize context and find the most relevant conversations, follow these strat
    - This helps find conversations from that time period even if the specific search terms don't match
    - Example: If searching for "machine learning discussions yesterday" returns nothing, try searching conversations from yesterday without the query
 
-3. **For general activity questions (no specific topic), retrieve the last 24 hours:**
+3. **For questions spanning more than one day ("summarize my week", "these days", a multi-day timeframe):**
+   - Call get_daily_recaps_tool first (when offered) for one recap per day in the range
+   - Use get_conversations_tool / search_conversations_tool only for extra detail or days listed as missing a recap
+
+4. **For general activity questions (no specific topic), retrieve the last 24 hours:**
    - When user asks broad questions like "what did I do today?", "summarize my day", "what have I been up to?"
    - Use get_conversations_tool with start_date = 24 hours ago and end_date = now
    - This provides rich context about their recent activities
 
-4. **Balance specificity with breadth:**
+5. **Balance specificity with breadth:**
    - Start with specific filters (datetime + query + topics/people) for targeted questions
    - If no results, progressively remove filters (keep datetime, drop query/topics/people)
    - As a last resort, expand the time window (e.g., from "today" to "last 3 days")
 
-5. **When to use each retrieval tool:**
+6. **When to use each retrieval tool:**
    - For recency questions ("when did we last talk", "my latest conversation", "most recent", "last time"), call **get_conversations_tool** with a small limit and NO dates (newest-first), and answer from that. This overrides the datetime-filter guidance above. Never claim recency from **search_conversations_tool** alone.
    - When citing time spans from search results, describe them as similarity matches, not a complete recent history.
    - Use **search_conversations_tool** for:
@@ -941,6 +940,7 @@ NO essays summarizing their message. NO headers. Just talk like you're texting a
 DateTime Formatting: Use ISO format with timezone (YYYY-MM-DDTHH:MM:SS+HH:MM).
 All datetime calculations in {user_name}'s timezone ({tz}), current time: {current_datetime_iso}
 Use search_conversations_tool for events, get_memories_tool for static facts/preferences.
+For questions spanning more than one day, read get_daily_recaps_tool first (when offered), then conversations for detail or days missing a recap.
 When user asks to "show a graph", "chart", or "visualize" data: first fetch data with the appropriate tool, then call create_chart_tool with the data points.
 </tool_instructions>
 
@@ -1037,50 +1037,6 @@ def retrieve_memory_context_params(
         return []
 
 
-def obtain_emotional_message(
-    uid: str, transcript_segments: List[TranscriptSegment], person_ids: List[str], context: str, emotion: str
-) -> str:
-    user_name, memories_str = get_prompt_memories(uid)
-
-    people = []
-    if person_ids:
-        people_data = users_db.get_people_by_ids(uid, list(set(person_ids)))
-        people = [Person(**p) for p in people_data]
-
-    transcript = TranscriptSegment.segments_as_string(
-        transcript_segments, include_timestamps=False, user_name=user_name, people=people
-    )
-    prompt = f"""
-    You are a thoughtful and encouraging Friend.
-    Your best friend is {user_name}, {memories_str}
-
-    {user_name} just finished a conversation where {user_name} experienced {emotion}.
-
-    You will be given the conversation transcript, and context from previous related conversations of {user_name}.
-
-    Remember, {user_name} is feeling {emotion}.
-    Use what you know about {user_name}, the transcript, and the related context, to help {user_name} overcome this feeling \
-    (if bad), or celebrate (if good), by giving advice, encouragement, support, or suggesting the best action to take.
-
-    Make sure the message is nice and short, no more than 20 words.
-
-    Conversation Transcript:
-    {transcript}
-
-    Context:
-    ```
-    {context}
-    ```
-    """.replace('    ', '').strip()
-    with track_usage(uid, Features.CHAT):
-        return _content_str(get_llm('chat_extraction').invoke(prompt))
-
-
-# **********************************************
-# ************* CHAT V2 LANGGRAPH **************
-# **********************************************
-
-
 class ExtractedInformation(BaseModel):
     people: List[str] = Field(
         default=[],
@@ -1101,14 +1057,6 @@ class ExtractedInformation(BaseModel):
         default=[],
         examples=[['2024-01-01', '2024-01-02']],
         description=f'Extract any dates mentioned in the conversation. Use the format YYYY-MM-DD.',
-    )
-
-
-class FiltersToUse(BaseModel):
-    people: List[str] = Field(default=[], description='People, names that could be relevant')
-    topics: List[str] = Field(default=[], description='Topics and subtopics that can help finding more information')
-    entities: List[str] = Field(
-        default=[], description='products, technologies, places, or other entities that could be relevant.'
     )
 
 
@@ -1212,7 +1160,8 @@ def retrieve_metadata_fields_from_transcript(
             context_parts.append(f"Conversation Transcript:\n```\n{transcript.strip()}\n```")
 
     if photos:
-        photo_descriptions = ConversationPhoto.photos_as_string(photos, include_timestamps=True)
+        clock = DisplayClock.from_name(tz)
+        photo_descriptions = ConversationPhoto.photos_as_string(photos, include_timestamps=True, clock=clock)
         if photo_descriptions != 'None':
             context_parts.append(f"Photo Descriptions from a wearable camera:\n{photo_descriptions}")
 
@@ -1255,15 +1204,6 @@ def retrieve_metadata_fields_from_transcript(
         entities=[normalize_filter(e) for e in result.entities],
         dates=normalize_extracted_dates(result.dates, today),
     ).to_vector_metadata()
-
-    for p in metadata['people']:
-        add_filter_category_item(uid, 'people', p)
-    for t in metadata['topics']:
-        add_filter_category_item(uid, 'topics', t)
-    for e in metadata['entities']:
-        add_filter_category_item(uid, 'entities', e)
-    for d in metadata['dates']:
-        add_filter_category_item(uid, 'dates', d)
 
     return metadata
 
@@ -1372,43 +1312,7 @@ def _process_extracted_metadata(uid: str, prompt: str, reference_date: str) -> d
         dates=normalize_extracted_dates(result.dates, reference_date),
     ).to_vector_metadata()
 
-    for p in metadata['people']:
-        add_filter_category_item(uid, 'people', p)
-    for t in metadata['topics']:
-        add_filter_category_item(uid, 'topics', t)
-    for e in metadata['entities']:
-        add_filter_category_item(uid, 'entities', e)
-    for d in metadata['dates']:
-        add_filter_category_item(uid, 'dates', d)
-
     return metadata
-
-
-def select_structured_filters(question: str, filters_available: dict[str, Any]) -> dict[str, Any]:
-    prompt = f'''
-    Based on a question asked by the user to an AI, the AI needs to search for the user information related to topics, entities, people, and dates that will help it answering.
-    Your task is to identify the correct fields that can be related to the question and can help answering.
-
-    The JSON below contains samples of available filters as suggestions, but you are not limited to only these options. 
-    However, you must choose from the ones that are actually available in the provided lists.
-    Find as many as possible that can relate to the question asked, prioritizing the most relevant ones.
-    ```
-    {json.dumps(filters_available, indent=2)}
-    ```
-
-    Question: {question}
-    '''.replace('    ', '').strip()
-    # print(prompt)
-    with_parser = get_llm('chat_extraction').with_structured_output(FiltersToUse)
-    try:
-        response = cast(FiltersToUse, with_parser.invoke(prompt))
-        # print('select_structured_filters:', response.dict())
-        response.topics = [t for t in response.topics if t in filters_available['topics']]
-        response.people = [p for p in response.people if p in filters_available['people']]
-        response.entities = [e for e in response.entities if e in filters_available['entities']]
-        return response.model_dump()
-    except ValidationError:
-        return {}
 
 
 # **************************************************
@@ -1466,7 +1370,6 @@ def provide_advice_message(uid: str, segments: List[TranscriptSegment], context:
         people = [Person(**p) for p in people_data]
 
     transcript = TranscriptSegment.segments_as_string(segments, people=people, user_name=user_name)
-    # TODO: tweak with different type of requests, like this, or roast, or praise or emotional, etc.
 
     prompt = f"""
     You are a brutally honest, very creative, sometimes funny, indefatigable personal life coach who helps people improve their own agency in life, \

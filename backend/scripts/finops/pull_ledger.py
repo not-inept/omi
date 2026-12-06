@@ -11,6 +11,9 @@ Optional: --page-size 5000 --project based-hardware --collection llm_gateway_att
 
 import argparse, collections, csv, hashlib, json, os, subprocess, sys, time, urllib.error, urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import auth_http  # noqa: E402
+
 PROJECT_DEFAULT = "based-hardware"
 COLLECTION_DEFAULT = "llm_gateway_attempts"
 ENV_SCRIPT = os.path.expanduser("~/.hermes/scripts/omi-prod-gcp-read-only-env.sh")
@@ -95,7 +98,11 @@ def i(v):
 
 class Api:
     def __init__(self, project, collection, timeout=300):
-        self.base = "https://firestore.googleapis.com/v1/projects/%s/databases/(default)/documents" % project
+        database = os.environ.get("FIRESTORE_DATABASE_ID") or "(default)"
+        # Keep in step with backend/utils/staging_fence.PROD_FIRESTORE_DATABASES.
+        if database not in ("(default)", "omi-uc1"):
+            raise SystemExit("FIRESTORE_DATABASE_ID=%r is not a production database" % database)
+        self.base = "https://firestore.googleapis.com/v1/projects/%s/databases/%s/documents" % (project, database)
         self.collection = collection
         self.timeout = timeout
         self.token = get_token()
@@ -108,8 +115,10 @@ class Api:
             headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            with auth_http.open_authenticated(req, timeout=self.timeout) as r:
                 return json.loads(r.read().decode())
+        except auth_http.RedirectRefused:
+            raise RuntimeError("firestore redirect refused") from None
         except urllib.error.HTTPError as e:
             if e.code == 401 and attempt_refresh:
                 sys.stderr.write("  [401] refreshing token\n")

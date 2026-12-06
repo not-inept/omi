@@ -219,7 +219,10 @@ class BaseBatchAudioWriter {
         writeData: @escaping (FileHandle, Data) throws -> Void = { try $0.write(contentsOf: $1) }
     ) {
         self.tag = tag
-        self.queue = queue ?? DispatchQueue(label: queueLabel)
+        // BLE batch and flash-drain writes are background file IO. Utility QoS
+        // keeps them off performance cores. Callers that pass a queue (phone-mic
+        // capture) keep that queue's class. Frames are enqueued, not dropped.
+        self.queue = queue ?? DispatchQueue(label: queueLabel, qos: .utility)
         self.recoveryPrefix = recoveryPrefix
         self.writeData = writeData
     }
@@ -440,7 +443,7 @@ class BaseBatchAudioWriter {
         ) else { return }
         for url in items {
             let name = url.lastPathComponent
-            guard name.hasPrefix(recoveryPrefix), name.hasSuffix(".bin.\(partSuffix)") else { continue }
+            guard (name.hasPrefix(recoveryPrefix) || (recoveryPrefix == "audio_omibatch_" && name.hasPrefix("audio_omibatchoverflow_"))), name.hasSuffix(".bin.\(partSuffix)") else { continue }
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             if size > 0 {
                 let finalURL = url.deletingPathExtension()

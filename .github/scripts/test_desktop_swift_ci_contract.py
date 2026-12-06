@@ -388,10 +388,37 @@ class DesktopSwiftCIContractTests(unittest.TestCase):
         advisory = _job_text(_workflow_text(), "desktop-siri-xcode27-advisory")
         condition = next(line.strip() for line in advisory.splitlines() if line.strip().startswith("if:"))
         self.assertIn("github.event_name == 'pull_request' && needs.changes.outputs.should_siri_advisory == 'true'", condition)
-        self.assertIn("github.event_name != 'pull_request' && (needs.changes.outputs.should_run_static == 'true' || needs.changes.outputs.should_run_tests == 'true')", condition)
+        self.assertIn("github.event_name != 'pull_request' && github.event_name != 'merge_group' && (needs.changes.outputs.should_run_static == 'true' || needs.changes.outputs.should_run_tests == 'true')", condition)
         self.assertIn("should_siri_advisory: ${{ steps.changed.outputs.should_siri_advisory }}", self.jobs["changes"])
         self.assertIn("continue-on-error: true", advisory)
         self.assertNotIn("desktop-siri-xcode27-advisory", self.jobs["desktop-swift"])
+
+    def test_merge_group_diffs_exact_queue_head_and_fails_closed(self):
+        """Queue evidence covers merge_group.base_sha..head_sha, never HEAD^."""
+        workflow = _workflow_text()
+        triggers = workflow.split("concurrency:", 1)[0]
+        self.assertIn("merge_group:", triggers)
+        self.assertIn("types: [checks_requested]", triggers)
+
+        changes = self.jobs["changes"]
+        self.assertIn('elif [ "${{ github.event_name }}" = "merge_group" ]; then', changes)
+        self.assertIn('MERGE_GROUP_BASE_SHA="${{ github.event.merge_group.base_sha }}"', changes)
+        self.assertIn('MERGE_GROUP_HEAD_SHA="${{ github.event.merge_group.head_sha }}"', changes)
+        self.assertIn('if [ "$(git rev-parse HEAD)" != "$MERGE_GROUP_HEAD_SHA" ]; then', changes)
+        self.assertIn('scripts/changed-files "$MERGE_GROUP_BASE_SHA" "$MERGE_GROUP_HEAD_SHA"', changes)
+        self.assertIn('echo "diff_base=$DIFF_BASE" >> "$GITHUB_OUTPUT"', changes)
+
+        # Merge groups fall through to github.sha (the group's exact head), so
+        # each group keeps an independent run that nothing cancels.
+        concurrency = workflow.split("jobs:", 1)[0]
+        self.assertIn(
+            "group: desktop-swift-${{ github.event.pull_request.number || github.sha }}",
+            concurrency,
+        )
+        self.assertIn(
+            "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+            concurrency,
+        )
 
     def test_independent_macos_phases_publish_native_step_outcomes(self):
         """A static failure must not mask the later independent Swift suite."""
@@ -540,7 +567,7 @@ class DesktopSwiftCIContractTests(unittest.TestCase):
         self.assertIn("--expect-absent", embed)
         self.assertIn("-emit-const-values", _runner_text())
         self.assertIn("Metadata.appintents", advisory)
-        self.assertIn("Siri release metadata requires Xcode 27.0", embed)
+        self.assertIn("Siri release metadata requires Xcode 27 or newer", embed)
         self.assertNotRegex(embed, r"\brg\b", "release metadata script must run on stock macos-26")
 
     def test_stable_metadata_check_does_not_invoke_unsupported_processor(self):
@@ -592,6 +619,46 @@ class DesktopSwiftCIContractTests(unittest.TestCase):
             result = subprocess.run(command, env=environment, text=True, capture_output=True, check=False)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("unexpectedly includes", result.stderr)
+
+    def test_siri_metadata_accepts_every_xcode_27_and_refuses_older(self):
+        """An exact `Xcode 27.0` match refused every dev build once Xcode 27.1 shipped."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "Desktop"
+            bundle = root / "Omi.app"
+            (bundle / "Contents/Resources").mkdir(parents=True)
+            objects = package / ".build/out/Debug/Omi Computer.build/Objects-normal/arm64"
+            objects.mkdir(parents=True)
+            (objects / "Main.swiftconstvalues").write_text("[]")
+            (package / "Sources").mkdir()
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            marker = root / "processor-called"
+            (fake_bin / "xcodebuild").write_text(
+                '#!/bin/sh\nprintf "%s\\nBuild version 27A1\\n" "$SIRI_TEST_XCODE"\n', encoding="utf-8")
+            (fake_bin / "xcrun").write_text(
+                '#!/bin/sh\ntouch "$SIRI_TEST_PROCESSOR_MARKER"; exit 99\n', encoding="utf-8")
+            for tool in fake_bin.iterdir():
+                tool.chmod(0o755)
+            command = [
+                "bash", str(REPO_ROOT / "desktop/macos/scripts/embed-app-intents-metadata.sh"),
+                str(package), str(bundle), "Debug", "arm64",
+            ]
+            for version, reaches_processor in (
+                ("Xcode 26.6", False), ("Xcode 27.0", True), ("Xcode 27.1", True), ("Xcode 28.0", True),
+            ):
+                with self.subTest(version=version):
+                    marker.unlink(missing_ok=True)
+                    environment = os.environ | {
+                        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                        "SIRI_TEST_XCODE": version,
+                        "SIRI_TEST_PROCESSOR_MARKER": str(marker),
+                    }
+                    result = subprocess.run(command, env=environment, text=True, capture_output=True, check=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(marker.exists(), reaches_processor, result.stderr)
+                    if not reaches_processor:
+                        self.assertIn("requires Xcode 27 or newer", result.stderr)
 
     def test_mobile_27_only_sources_compile_out_on_required_ci(self):
         root = REPO_ROOT / "app/ios/Runner/SiriIntegration"
@@ -904,6 +971,56 @@ class DesktopSwiftCIContractTests(unittest.TestCase):
 
         self.assertNotIn("xcodebuild -version | head -1", runner)
         self.assertIn("sed -n '1p'", runner)
+
+    # --- partial-clone checkout recovery -----------------------------------
+
+    def _checkout_recovery_gaps(self, job: str) -> list[str]:
+        """Reasons the blob:none checkout recovery can fail open."""
+        gaps: list[str] = []
+        checkout = job.split("\n      - name: Checkout code", 1)[-1].split("\n      - name: ", 1)[0]
+        if "id: checkout" not in checkout:
+            gaps.append("the checkout has no id for the recovery to test")
+        if "continue-on-error: true" not in checkout:
+            gaps.append("a corrupt hydration aborts before the recovery can run")
+        marker = "\n      - name: Recover checkout from a corrupt object pack"
+        if marker not in job:
+            return gaps + ["no recovery step retries the hydration"]
+        recovery = job.split(marker, 1)[1].split("\n      - name: ", 1)[0]
+        if "if: steps.checkout.outcome == 'failure'" not in recovery:
+            gaps.append("the recovery is not gated on the failed checkout")
+        if '"$TARGET_SHA"' not in recovery:
+            gaps.append("the recovery cannot fetch the checked-out SHA")
+        if 'git checkout --progress --force "$TARGET_SHA"' not in recovery:
+            gaps.append("the recovery does not re-checkout the SHA")
+        if "git diff --quiet HEAD --" not in recovery:
+            gaps.append("the completeness test discards git diff's status")
+        if "exit 1" not in recovery:
+            gaps.append("an exhausted recovery does not fail the job")
+        return gaps
+
+    def test_partial_checkout_recovery_cannot_fail_open(self):
+        """Run 46986079365 attempt 1: a corrupt blob pack aborted the checkout.
+
+        The commit passed on attempt 2, so the hydration must be retried. The
+        checkout's ``continue-on-error`` is only safe as one half of that pair:
+        a recovery that is ungated, cannot fetch the SHA, or reads a failed
+        ``git diff`` as a clean tree would let a partial tree reach the checks.
+        """
+        self.assertEqual(self._checkout_recovery_gaps(self.jobs["desktop-swift-verify"]), [])
+
+    def test_adversarial_partial_checkout_recovery_removal_detected(self):
+        """Dropping any half of the recovery pair must be caught."""
+        job = self.jobs["desktop-swift-verify"]
+        self.assertEqual(self._checkout_recovery_gaps(job), [])
+        for tamper, expected in (
+            ("continue-on-error: true", "continue-on-error: false"),
+            ("if: steps.checkout.outcome == 'failure'", "if: false"),
+            ('"$TARGET_SHA"', '"HEAD"'),
+            ("git diff --quiet HEAD --", "true"),
+            ("git checkout --progress --force", "git checkout --force"),
+        ):
+            with self.subTest(tamper=tamper):
+                self.assertTrue(self._checkout_recovery_gaps(job.replace(tamper, expected)), tamper)
 
     # --- adversarial: removing any guard must fail -------------------------
 

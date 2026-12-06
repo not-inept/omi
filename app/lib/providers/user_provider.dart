@@ -40,17 +40,33 @@ class UserProvider with ChangeNotifier {
   /// so the loader can preserve the last known state. Injectable for tests.
   final Future<Map<String, dynamic>?> Function() _trainingDataFetcher;
 
+  /// Fetches the transcription preferences. Returns `null` on a failed fetch
+  /// so the loader can keep the cached values. Injectable for tests.
+  final Future<Map<String, dynamic>?> Function() _transcriptionPreferencesFetcher;
+
+  /// Saves the custom vocabulary, replacing the whole list on the server.
+  /// Returns `false` when the write did not take effect. Injectable for tests.
+  final Future<bool> Function(List<String> vocabulary) _vocabularySetter;
+
   UserProvider({
     Future<bool?> Function()? privateCloudSyncFetcher,
     Future<bool> Function(bool value)? privateCloudSyncSetter,
     Future<Map<String, dynamic>?> Function()? trainingDataFetcher,
+    Future<Map<String, dynamic>?> Function()? transcriptionPreferencesFetcher,
+    Future<bool> Function(List<String> vocabulary)? vocabularySetter,
   })  : _privateCloudSyncFetcher = privateCloudSyncFetcher ?? getPrivateCloudSyncEnabled,
         _privateCloudSyncSetter = privateCloudSyncSetter ?? setPrivateCloudSyncEnabled,
-        _trainingDataFetcher = trainingDataFetcher ?? getTrainingDataOptIn;
+        _trainingDataFetcher = trainingDataFetcher ?? getTrainingDataOptIn,
+        _transcriptionPreferencesFetcher = transcriptionPreferencesFetcher ?? getTranscriptionPreferences,
+        _vocabularySetter = vocabularySetter ?? ((vocabulary) => setTranscriptionPreferences(vocabulary: vocabulary));
 
   String _dataProtectionLevel = 'standard';
   bool _isLoading = false;
   bool _privateCloudSyncEnabled = false;
+
+  /// True once the server has answered for [privateCloudSyncEnabled] this session; until then the
+  /// value is a default, and nothing may tell the user that cloud audio is off.
+  bool _privateCloudSyncKnown = false;
   bool _trainingDataOptedIn = false;
   String? _trainingDataStatus;
 
@@ -71,6 +87,11 @@ class UserProvider with ChangeNotifier {
   bool _singleLanguageMode = false;
   List<String> _transcriptionVocabulary = [];
 
+  // Whether _transcriptionVocabulary came from the server. Until then it is the
+  // cached copy, which is empty after a reinstall or sign-out and out of date
+  // after an edit on another device.
+  bool _transcriptionVocabularyLoaded = false;
+
   // Loading states for transcription settings
   bool _isUpdatingSingleLanguageMode = false;
   bool _isUpdatingVocabulary = false;
@@ -85,6 +106,7 @@ class UserProvider with ChangeNotifier {
   String get dataProtectionLevel => _dataProtectionLevel;
   bool get isLoading => _isLoading;
   bool get privateCloudSyncEnabled => _privateCloudSyncEnabled;
+  bool get privateCloudSyncKnown => _privateCloudSyncKnown;
   bool get trainingDataOptedIn => _trainingDataOptedIn;
   String? get trainingDataStatus => _trainingDataStatus;
   bool get isMigrating => _isMigrating;
@@ -100,6 +122,7 @@ class UserProvider with ChangeNotifier {
     _dataProtectionLevel = 'standard';
     _isLoading = false;
     _privateCloudSyncEnabled = false;
+    _privateCloudSyncKnown = false;
     _trainingDataOptedIn = false;
     _trainingDataStatus = null;
     _isMigrating = false;
@@ -113,6 +136,7 @@ class UserProvider with ChangeNotifier {
     _lastKnownLocation = null;
     _singleLanguageMode = false;
     _transcriptionVocabulary = [];
+    _transcriptionVocabularyLoaded = false;
     _isUpdatingSingleLanguageMode = false;
     _isUpdatingVocabulary = false;
     notifyListeners();
@@ -213,8 +237,12 @@ class UserProvider with ChangeNotifier {
     prefs.cachedTranscriptionVocabulary = _transcriptionVocabulary;
   }
 
-  @visibleForTesting
-  Future<void> loadPrivateCloudSyncStatus() => _loadPrivateCloudSyncStatus(_sessionGeneration);
+  /// Reads the cloud audio setting from the server and tells listeners. People and the tag outcome
+  /// card call it so they can say why a voice was not learned.
+  Future<void> loadPrivateCloudSyncStatus() async {
+    await _loadPrivateCloudSyncStatus(_sessionGeneration);
+    notifyListeners();
+  }
 
   Future<void> _loadPrivateCloudSyncStatus(int generation) async {
     try {
@@ -225,6 +253,7 @@ class UserProvider with ChangeNotifier {
       // (and lose recordings the user meant to keep) on a transient error.
       if (enabled != null) {
         _privateCloudSyncEnabled = enabled;
+        _privateCloudSyncKnown = true;
       }
     } catch (e) {
       if (generation != _sessionGeneration) return;
@@ -235,11 +264,12 @@ class UserProvider with ChangeNotifier {
 
   Future<void> _loadTranscriptionPreferences(int generation) async {
     try {
-      final prefs = await getTranscriptionPreferences();
+      final prefs = await _transcriptionPreferencesFetcher();
       if (generation != _sessionGeneration) return;
       if (prefs != null) {
         _singleLanguageMode = prefs['single_language_mode'] ?? false;
         _transcriptionVocabulary = List<String>.from(prefs['vocabulary'] ?? []);
+        _transcriptionVocabularyLoaded = true;
         _syncToCache();
         notifyListeners();
       }
@@ -322,7 +352,7 @@ class UserProvider with ChangeNotifier {
     notifyListeners();
 
     try {
-      final success = await setTranscriptionPreferences(vocabulary: vocabulary);
+      final success = await _vocabularySetter(vocabulary);
       if (success) {
         _transcriptionVocabulary = vocabulary;
         _syncToCache();
@@ -337,24 +367,55 @@ class UserProvider with ChangeNotifier {
     }
   }
 
+  /// A save replaces the whole list on the server, so an edit must start from
+  /// the server's list rather than the cached copy left by a failed load. Loads
+  /// it if needed; returns false, and nothing is saved, while it can't be read.
+  Future<bool> _loadVocabularyBeforeEdit() async {
+    if (_transcriptionVocabularyLoaded) return true;
+    if (_isUpdatingVocabulary) return false;
+
+    _isUpdatingVocabulary = true;
+    notifyListeners();
+
+    try {
+      await _loadTranscriptionPreferences(_sessionGeneration);
+    } finally {
+      _isUpdatingVocabulary = false;
+      notifyListeners();
+    }
+    return _transcriptionVocabularyLoaded;
+  }
+
   Future<bool> addVocabularyWords(List<String> words) async {
     if (words.isEmpty) return false;
-    final trimingWords = words.map((w) => w.trim()).where((w) => !_transcriptionVocabulary.contains(w));
-    if (trimingWords.isEmpty) {
+    if (!await _loadVocabularyBeforeEdit()) return false;
+    final seen = _transcriptionVocabulary.toSet();
+    final newWords = <String>[];
+    for (final raw in words) {
+      final w = raw.trim();
+      if (w.isEmpty) continue;
+      if (!seen.add(w)) continue;
+      newWords.add(w);
+    }
+    if (newWords.isEmpty) {
       return false;
     }
-    final newVocabulary = [..._transcriptionVocabulary, ...trimingWords];
+    final newVocabulary = [..._transcriptionVocabulary, ...newWords];
     return updateTranscriptionVocabulary(newVocabulary);
   }
 
   Future<bool> removeVocabularyWord(String word) async {
+    if (!await _loadVocabularyBeforeEdit()) return false;
     final newVocabulary = _transcriptionVocabulary.where((w) => w != word).toList();
     return updateTranscriptionVocabulary(newVocabulary);
   }
 
   Future<void> setPrivateCloudSync(bool value) async {
+    final generation = _sessionGeneration;
     try {
       final success = await _privateCloudSyncSetter(value);
+      // Signed out meanwhile: the result belongs to the previous account.
+      if (generation != _sessionGeneration) return;
       // A rejected write (no response / non-200 / status != ok) must surface as
       // an error, not be swallowed. Otherwise the caller shows a success message
       // while the toggle snaps back to its old state — the user believes cloud
@@ -363,6 +424,7 @@ class UserProvider with ChangeNotifier {
         throw Exception('Server rejected private cloud sync update');
       }
       _privateCloudSyncEnabled = value;
+      _privateCloudSyncKnown = true;
       notifyListeners();
     } catch (e, stackTrace) {
       Logger.error('Failed to set private cloud sync: $e\n$stackTrace');

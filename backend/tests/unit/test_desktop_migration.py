@@ -18,6 +18,10 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+# Preload the real api_core retry chain before the google.auth stub below: the
+# shared firestore no-retry policy (database.firestore_retry) imports it.
+from google.api_core import retry as api_retry  # noqa: F401
 from tests.unit.fixtures.strict_firestore_transaction import StrictFirestore
 
 # Paths
@@ -132,6 +136,7 @@ sys.modules["google.cloud.firestore_v1"].transactional = lambda f: f
 
 redis_stub = sys.modules["database.redis_db"]
 redis_stub.r = MagicMock()
+redis_stub.create_bounded_redis_client = MagicMock(return_value=redis_stub.r)
 redis_stub.delete_cached_user_geolocation = MagicMock()
 setattr(redis_stub, 'try_acquire_client_device_write_lock', MagicMock(return_value=True))
 redis_stub.try_acquire_user_platform_write_lock = MagicMock(return_value=True)
@@ -148,6 +153,7 @@ client_stub.db = mock_db
 client_stub.delete_collection_recursive = MagicMock()
 client_stub.document_id_from_seed = MagicMock(return_value="seed-id")
 client_stub.get_firestore_client = MagicMock(return_value=mock_db)
+client_stub.run_transactional = MagicMock()
 # database.screen_activity imports the data-plane seam's lazy proxy at its own
 # import site (see database/_client.py's get_data_plane_firestore_client()).
 client_stub.data_plane_db = mock_db
@@ -171,9 +177,10 @@ models_users_stub.LocationContextConsentStatus = MagicMock()
 models_users_stub.LOCATION_CONTEXT_DISCLOSED_PROVIDERS = ()
 models_users_stub.LOCATION_CONTEXT_PURPOSE = "city_context"
 
-_stub_package("utils")
-_stub_package("utils.other")
-_stub_package("utils.observability")
+# Resolve pure read-cache/lever helpers while retaining explicit heavy-dependency stubs.
+_ensure_package_path("utils", BACKEND_DIR / "utils")
+_ensure_package_path("utils.other", BACKEND_DIR / "utils" / "other")
+_ensure_package_path("utils.observability", BACKEND_DIR / "utils" / "observability")
 profile_authority_stub = _stub_module("database.speaker_profile_authority")
 profile_authority_stub.person_teaching_authorized = MagicMock(return_value=False)
 fallback_stub = _stub_module("utils.observability.fallback")
@@ -233,6 +240,7 @@ request_validation_stub = _stub_module("utils.request_validation")
 request_validation_stub.validate_calendar_date = lambda value, field_name='date': value
 redis_stub = _stub_module("database.redis_db")
 redis_stub.r = MagicMock()
+redis_stub.create_bounded_redis_client = MagicMock(return_value=redis_stub.r)
 redis_stub.delete_cached_user_geolocation = MagicMock()
 setattr(redis_stub, 'try_acquire_client_device_write_lock', MagicMock(return_value=True))
 redis_stub.try_acquire_user_platform_write_lock = MagicMock(return_value=True)
@@ -263,7 +271,7 @@ from routers.advice import CreateAdviceRequest  # noqa: E402
 from routers.staged_tasks import BatchUpdateScoresRequest, BatchScoreEntry  # noqa: E402
 import routers.staged_tasks as staged_router  # noqa: E402
 
-# Cannot import routers.users directly — it pulls in database.conversations → utils.other.hume
+# Cannot import routers.users directly — it pulls in database.conversations
 # which has heavy deps. Mirror the models here and verify parity via AST test below.
 
 

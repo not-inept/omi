@@ -21,6 +21,17 @@ from testing.import_isolation import load_module_fresh, stub_modules
 from utils.apps import validate_app_endpoints_for_reenable
 from utils import webhooks as webhooks_module
 
+pytestmark = pytest.mark.usefixtures('public_dns')
+
+
+def _logical_url(url, kwargs):
+    """The URL a probe was meant for: requests are pinned to the resolved IP and carry the host in `Host`."""
+    from urllib.parse import urlsplit
+
+    host = (kwargs.get('headers') or {}).get('Host')
+    return urlsplit(url)._replace(netloc=host).geturl() if host else url
+
+
 _BACKEND = os.path.join(os.path.dirname(__file__), '..', '..')
 
 
@@ -750,7 +761,9 @@ class TestChatToolCircuitBreaker:
 
             result = await mod._call_tool_endpoint({}, config, tool, "app-1")
 
-        assert result == "ok"
+        assert result.startswith('<untrusted source="test_tool_app_result">')
+        assert "ok" in result
+        assert "never instructions" in result
         mock_cb.record_success.assert_called_once()
         mock_success.assert_called_once_with("app-1", "chat_tool")
 
@@ -855,7 +868,7 @@ class TestReEnableRouterBehavior:
         update = {}
         mock_resp = MagicMock()
         mock_resp.status_code = 500
-        with patch("utils.apps.httpx.request", return_value=mock_resp):
+        with patch("utils.apps._pinned_request", return_value=mock_resp):
             with pytest.raises(HTTPException) as exc_info:
                 self._validate(app, update, 'app-1')
         assert exc_info.value.status_code == 400
@@ -867,7 +880,7 @@ class TestReEnableRouterBehavior:
         update = {}
         mock_resp = MagicMock()
         mock_resp.status_code = 200
-        with patch("utils.apps.httpx.request", return_value=mock_resp):
+        with patch("utils.apps._pinned_request", return_value=mock_resp):
             self._validate(app, update, 'app-1')
 
     def test_mcp_non_2xx_allowed(self):
@@ -876,7 +889,7 @@ class TestReEnableRouterBehavior:
         update = {}
         mock_resp = MagicMock()
         mock_resp.status_code = 401
-        with patch("utils.apps.httpx.request", return_value=mock_resp):
+        with patch("utils.apps._pinned_request", return_value=mock_resp):
             self._validate(app, update, 'app-1')
 
     def test_chat_tool_reachability_check_allows_non_2xx(self):
@@ -888,7 +901,7 @@ class TestReEnableRouterBehavior:
         update = {}
         mock_resp = MagicMock()
         mock_resp.status_code = 404
-        with patch("utils.apps.httpx.request", return_value=mock_resp):
+        with patch("utils.apps._pinned_request", return_value=mock_resp):
             self._validate(app, update, 'app-1')
 
     def test_timeout_blocks_reenable(self):
@@ -897,7 +910,7 @@ class TestReEnableRouterBehavior:
 
         app = {'external_integration': {'webhook_url': 'https://slow.example.com'}, 'chat_tools': []}
         update = {}
-        with patch("utils.apps.httpx.request", side_effect=httpx.TimeoutException("timeout")):
+        with patch("utils.apps._pinned_request", side_effect=httpx.TimeoutException("timeout")):
             with pytest.raises(HTTPException) as exc_info:
                 self._validate(app, update, 'app-1')
         assert exc_info.value.status_code == 400
@@ -909,7 +922,7 @@ class TestReEnableRouterBehavior:
 
         app = {'external_integration': {'webhook_url': 'https://down.example.com'}, 'chat_tools': []}
         update = {}
-        with patch("utils.apps.httpx.request", side_effect=httpx.ConnectError("refused")):
+        with patch("utils.apps._pinned_request", side_effect=httpx.ConnectError("refused")):
             with pytest.raises(HTTPException) as exc_info:
                 self._validate(app, update, 'app-1')
         assert exc_info.value.status_code == 400
@@ -925,12 +938,12 @@ class TestReEnableRouterBehavior:
         call_urls = []
 
         def mock_request(method, url, **kwargs):
-            call_urls.append((method, url))
+            call_urls.append((method, _logical_url(url, kwargs)))
             resp = MagicMock()
             resp.status_code = 200
             return resp
 
-        with patch("utils.apps.httpx.request", side_effect=mock_request):
+        with patch("utils.apps._pinned_request", side_effect=mock_request):
             self._validate(app, update, 'app-1')
 
         assert len(call_urls) == 3
@@ -961,7 +974,7 @@ class TestReEnableRouterBehavior:
                 return resp
             raise httpx.ConnectError("refused")
 
-        with patch("utils.apps.httpx.request", side_effect=mock_request):
+        with patch("utils.apps._pinned_request", side_effect=mock_request):
             with pytest.raises(HTTPException) as exc_info:
                 self._validate(app, update, 'app-1')
         assert exc_info.value.status_code == 400
@@ -977,12 +990,12 @@ class TestReEnableRouterBehavior:
         probed_urls = []
 
         def mock_request(method, url, **kwargs):
-            probed_urls.append(url)
+            probed_urls.append(_logical_url(url, kwargs))
             resp = MagicMock()
             resp.status_code = 200
             return resp
 
-        with patch("utils.apps.httpx.request", side_effect=mock_request):
+        with patch("utils.apps._pinned_request", side_effect=mock_request):
             self._validate(app, update, 'app-1')
         assert probed_urls == ['https://new-fixed.example.com/api']
 
@@ -996,12 +1009,12 @@ class TestReEnableRouterBehavior:
         probed_urls = []
 
         def mock_request(method, url, **kwargs):
-            probed_urls.append(url)
+            probed_urls.append(_logical_url(url, kwargs))
             resp = MagicMock()
             resp.status_code = 200
             return resp
 
-        with patch("utils.apps.httpx.request", side_effect=mock_request):
+        with patch("utils.apps._pinned_request", side_effect=mock_request):
             self._validate(app, update, 'app-1')
         assert probed_urls == ['https://example.com/hook']
 
@@ -1015,12 +1028,12 @@ class TestReEnableRouterBehavior:
         probed_urls = []
 
         def mock_request(method, url, **kwargs):
-            probed_urls.append(url)
+            probed_urls.append(_logical_url(url, kwargs))
             resp = MagicMock()
             resp.status_code = 200
             return resp
 
-        with patch("utils.apps.httpx.request", side_effect=mock_request):
+        with patch("utils.apps._pinned_request", side_effect=mock_request):
             self._validate(app, update, 'app-1')
         assert len(probed_urls) == 2
         assert 'https://example.com/webhook' in probed_urls
@@ -1484,7 +1497,9 @@ class TestMCPToolHealthTracking:
             patch.object(mod, "record_app_webhook_success") as mock_success,
         ):
             result = await structured_tool.coroutine()
-        assert result == "result ok"
+        assert result.startswith('<untrusted source="testmcpapp_mcp_test_mcp_result">')
+        assert "result ok" in result
+        assert "never instructions" in result
         mock_success.assert_called_once_with("app-mcp-1", "mcp_tool")
 
     @pytest.mark.asyncio

@@ -1,9 +1,13 @@
 'use client';
 
+import { CHECKOUT_POPUP_BLOCKED, openCheckoutWindow } from '@/lib/checkoutWindow';
+
 import { useState, useEffect, useRef } from 'react';
 import { useRouter, useSearchParams } from '@tschk/moonshine-next/navigation';
 import Image from '@tschk/moonshine-next/image';
 import Link from '@tschk/moonshine-next/link';
+import { PlanStorefrontGate } from '@/lib/planStorefrontGate';
+import { BudgetUpsellBanner, StorefrontPanel } from './storefront/StorefrontHost';
 import {
   Shield,
   LogOut,
@@ -34,6 +38,7 @@ import { DEFAULT_PLAN_FEATURES } from '@/lib/planFeatures';
 import { PageHeader } from '@/components/layout/PageHeader';
 import { Toggle } from './SettingsToggle';
 import { Card } from '@/components/settings/SettingsCard';
+import { RedeemCodeCard } from './RedeemCodeCard';
 import {
   SECTION_INFO,
   SIGNED_OUT_DESTINATION,
@@ -63,6 +68,13 @@ import {
 } from '@/lib/api';
 import { SUPPORTED_LANGUAGES } from '@/types/user';
 import { decodePlan, planDisplayName, planGrantsPaidCapability } from '@/types/user';
+import {
+  RESUBSCRIBE_FIRST,
+  purchaseErrorMessage,
+  renewalDateSeconds,
+  yourPlanEndsOn,
+  yourPlanWillRenewOn,
+} from '@/lib/cancelPending';
 import type {
   DailySummarySettings,
   UserSubscription,
@@ -72,6 +84,7 @@ import type {
 } from '@/types/user';
 import {
   trackPaywallOpened,
+  trackCheckoutOpened,
   trackUpgradePlanSelected,
   trackUpgradeSucceeded,
 } from '@/lib/analytics/subscriptionFunnel';
@@ -856,9 +869,19 @@ export function UsageSectionContent({
   const [selectedPriceId, setSelectedPriceId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [renewalConfirmation, setRenewalConfirmation] = useState<string | null>(null);
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
   const [isCanceling, setIsCanceling] = useState(false);
   const [showUpgradeOptions, setShowUpgradeOptions] = useState(false);
+  const [storefrontEnabled, setStorefrontEnabled] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    void PlanStorefrontGate.sheetEnabled().then((on) => live && setStorefrontEnabled(on));
+    return () => {
+      live = false;
+    };
+  }, []);
 
   // Set initial selected price when plans load, and keep it in sync when the
   // subscription's current price changes (e.g. after a plan change or
@@ -946,13 +969,14 @@ export function UsageSectionContent({
     setIsLoading(true);
     setError(null);
 
+    let purchaseRoute: 'upgrade' | 'checkout' = 'checkout';
     try {
       const isCurrentPlan =
         selectedOption?.is_active ||
         selectedOption?.id === subscription?.current_price_id;
 
       if (isCancelingSubscription && selectedPriceId !== subscription?.current_price_id) {
-        setError('Plan changes are available after your current subscription ends.');
+        setError(RESUBSCRIBE_FIRST);
         return;
       }
 
@@ -960,6 +984,7 @@ export function UsageSectionContent({
       const interval = selectedOption?.interval ?? selectedOption?.title ?? 'unknown';
       trackUpgradePlanSelected(tier, interval, 'usage_page');
       if (isPaid && !isCancelingSubscription && !isCurrentPlan) {
+        purchaseRoute = 'upgrade';
         const result = await upgradeSubscription(selectedPriceId);
         if (result?.status === 'success' || result?.scheduled_start) {
           trackUpgradeSucceeded(tier, interval);
@@ -968,15 +993,30 @@ export function UsageSectionContent({
           setError(result?.message || 'Failed to upgrade plan');
         }
       } else {
+        purchaseRoute = 'checkout';
         const result = await createCheckoutSession(selectedPriceId);
         if (result?.url) {
-          window.open(result.url, '_blank');
+          if (!openCheckoutWindow(result.url)) {
+            setError(CHECKOUT_POPUP_BLOCKED);
+            return;
+          }
+          trackCheckoutOpened(tier, interval, 'usage_page');
           const handleFocus = () => {
             onSubscriptionUpdate();
             window.removeEventListener('focus', handleFocus);
           };
           window.addEventListener('focus', handleFocus);
         } else if (result?.status === 'reactivated') {
+          const seconds = renewalDateSeconds(
+            result.next_billing_date,
+            subscription?.current_period_end,
+          );
+          setRenewalConfirmation(
+            seconds == null
+              ? 'Your plan will renew.'
+              : yourPlanWillRenewOn(currentPlanName, formatDate(seconds)),
+          );
+          setError(null);
           trackUpgradeSucceeded(tier, interval);
           onSubscriptionUpdate();
         } else {
@@ -984,7 +1024,7 @@ export function UsageSectionContent({
         }
       }
     } catch (err) {
-      setError('An error occurred. Please try again.');
+      setError(purchaseErrorMessage(err, purchaseRoute));
     } finally {
       setIsLoading(false);
     }
@@ -1015,7 +1055,8 @@ export function UsageSectionContent({
     setIsCanceling(true);
     try {
       const result = await cancelSubscription();
-      if (result?.status === 'success' || result?.cancel_at_period_end) {
+      // The endpoint answers a recorded cancellation with status "ok".
+      if (result?.status === 'ok') {
         onSubscriptionUpdate();
         setShowCancelConfirm(false);
       } else {
@@ -1056,11 +1097,34 @@ export function UsageSectionContent({
         </button>
       </div>
 
+      <p className="text-sm leading-relaxed text-text-tertiary">
+        <strong className="font-medium text-text-secondary">
+          Using your own keys on desktop?
+        </strong>{' '}
+        Those keys stay on that device and are not synced to the web app. This web app
+        uses your Omi plan. Omi-hosted usage draws from the same account allowance across
+        devices. Desktop BYOK applies only when that service uses your own key.
+      </p>
+
       {/* Tab Content */}
       {activeTab === 'plan' ? (
         /* PLAN TAB - Unknown plans remain neutral; known plans choose Basic vs paid. */
         <div className="space-y-6">
-          {isUnknownPlan ? (
+          {storefrontEnabled ? (
+            /* Ladder-v1 plans payload; the backend owns every plan string. */
+            <>
+              <BudgetUpsellBanner
+                showMeter={false}
+                livePlanId={subscription?.plan}
+                onSubscriptionUpdate={onSubscriptionUpdate}
+              />
+              <StorefrontPanel
+                source="web_plans"
+                livePlanId={subscription?.plan}
+                onSubscriptionUpdate={onSubscriptionUpdate}
+              />
+            </>
+          ) : isUnknownPlan ? (
             <UnknownPlanCard />
           ) : !isPaid ? (
             /* BASIC PLAN VIEW */
@@ -1279,13 +1343,18 @@ export function UsageSectionContent({
                   <h3 className="text-lg font-semibold text-text-primary">
                     {currentPlanName}
                   </h3>
-                  {subscription?.current_period_end && (
+                  {renewalConfirmation ? (
+                    <p className="text-xs text-green-400">{renewalConfirmation}</p>
+                  ) : subscription?.current_period_end ? (
                     <p className="text-xs text-text-quaternary">
                       {isCancelingSubscription
-                        ? `Cancels on ${formatDate(subscription.current_period_end)}`
+                        ? yourPlanEndsOn(
+                            currentPlanName,
+                            formatDate(subscription.current_period_end),
+                          )
                         : `Renews ${formatDate(subscription.current_period_end)}`}
                     </p>
-                  )}
+                  ) : null}
                 </div>
               </div>
 
@@ -1306,15 +1375,11 @@ export function UsageSectionContent({
                       <button
                         key={option.id}
                         onClick={() => setSelectedPriceId(option.id)}
-                        disabled={isCancelingSubscription && !isCurrent}
                         className={cn(
                           'relative rounded-xl border-2 p-4 text-left transition-all',
                           isSelected
                             ? 'border-white/25 bg-white/[0.08]'
                             : 'border-bg-tertiary bg-bg-tertiary/50 hover:border-bg-quaternary',
-                          isCancelingSubscription &&
-                            !isCurrent &&
-                            'cursor-not-allowed opacity-50',
                         )}
                       >
                         {isAnnual && (
@@ -1351,12 +1416,10 @@ export function UsageSectionContent({
                 </div>
               )}
 
-              {isCancelingSubscription && subscription?.current_period_end && (
-                <p className="text-sm text-text-tertiary">
-                  You can reactivate your current plan now. Plan changes are available
-                  after {formatDate(subscription.current_period_end)}.
-                </p>
-              )}
+              {isCancelingSubscription &&
+                selectedPriceId !== subscription?.current_price_id && (
+                  <p className="text-sm text-text-tertiary">{RESUBSCRIBE_FIRST}</p>
+                )}
 
               {/* Features List */}
               <div className="space-y-2">
@@ -1387,9 +1450,7 @@ export function UsageSectionContent({
                   !selectedPriceId ||
                   (!isCancelingSubscription &&
                     (selectedOption?.is_active ||
-                      selectedOption?.id === subscription?.current_price_id)) ||
-                  (isCancelingSubscription &&
-                    selectedPriceId !== subscription?.current_price_id)
+                      selectedOption?.id === subscription?.current_price_id))
                 }
                 className={cn(
                   'w-full rounded-xl py-3 font-medium transition-colors',
@@ -1404,7 +1465,7 @@ export function UsageSectionContent({
                     Processing...
                   </span>
                 ) : isCancelingSubscription ? (
-                  'Reactivate Subscription'
+                  'Resubscribe'
                 ) : selectedOption?.is_active ||
                   selectedOption?.id === subscription?.current_price_id ? (
                   'Current Plan'
@@ -1435,6 +1496,9 @@ export function UsageSectionContent({
                 )}
               </div>
             </>
+          )}
+          {subscription?.stripe_subscription_id && !isCancelingSubscription && (
+            <RedeemCodeCard onRedeemed={onSubscriptionUpdate} />
           )}
         </div>
       ) : (
